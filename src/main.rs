@@ -1,4 +1,8 @@
+// Release builds are GUI apps: no console window behind the main window.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod app;
+mod bundle;
 mod face_detect;
 mod gpu_retouch;
 mod models;
@@ -11,7 +15,23 @@ use app::RetouchApp;
 use eframe::egui;
 
 fn main() -> eframe::Result<()> {
+    // Unpack bundled ffmpeg / ONNX Runtime / models (single-file build) before anything uses them.
+    bundle::init();
+
+    // Direct3D 12 / Vulkan via wgpu first (works on any DX12 GPU, and on the WARP software
+    // renderer when there is no GPU driver); OpenGL as a last resort.
+    match run(eframe::Renderer::Wgpu) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            eprintln!("wgpu renderer failed ({e}); retrying with OpenGL");
+            run(eframe::Renderer::Glow)
+        }
+    }
+}
+
+fn run(renderer: eframe::Renderer) -> eframe::Result<()> {
     let options = eframe::NativeOptions {
+        renderer,
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1280.0, 780.0])
             .with_min_inner_size([900.0, 600.0])

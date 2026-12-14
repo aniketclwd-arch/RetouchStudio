@@ -126,6 +126,8 @@ pub struct Hardware {
     pub ram_gb: f32,
     pub gpu_name: String,
     pub gpu_discrete: bool,
+    /// Software renderer only (no GPU driver, VM, remote desktop): GPU AI would be slower than CPU.
+    pub gpu_software: bool,
 }
 
 impl Hardware {
@@ -136,6 +138,7 @@ impl Hardware {
             ram_gb: total_ram_gb(),
             gpu_name: gpu.map(|g| g.name.clone()).unwrap_or_else(|| "Unknown".into()),
             gpu_discrete: gpu.map(|g| g.device_type == wgpu::DeviceType::DiscreteGpu).unwrap_or(false),
+            gpu_software: gpu.map(|g| g.device_type == wgpu::DeviceType::Cpu).unwrap_or(true),
         }
     }
 
@@ -143,6 +146,9 @@ impl Hardware {
     pub fn recommended_tier(&self) -> QualityTier {
         if self.gpu_discrete && self.ram_gb >= 7.5 {
             QualityTier::Quality
+        } else if self.gpu_software {
+            // Even the retouch shader runs on the CPU here: keep the AI side light.
+            QualityTier::Lite
         } else if self.cpu_cores >= 6 && self.ram_gb >= 7.5 {
             QualityTier::Balanced
         } else {
@@ -193,7 +199,7 @@ impl AiConfig {
             Device::Cpu => false,
             Device::Gpu => true,
             // DirectML also helps integrated GPUs, but on very weak machines CPU is steadier.
-            Device::Auto => hw.gpu_discrete || tier != QualityTier::Lite,
+            Device::Auto => !hw.gpu_software && (hw.gpu_discrete || tier != QualityTier::Lite),
         };
         let threads = if s.cpu_threads == 0 {
             (hw.cpu_cores / 2).clamp(1, 4)

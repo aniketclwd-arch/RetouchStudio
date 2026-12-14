@@ -135,6 +135,9 @@ impl RetouchApp {
             status_msg: "Ready — open or drop a video to begin".to_string(),
         };
         app.load_ai_models();
+        if let Some(e) = crate::bundle::error() {
+            app.status_msg = format!("Could not unpack the bundled tools and models: {e}");
+        }
         if let Some(path) = initial_video {
             app.open_video(path);
         }
@@ -230,8 +233,8 @@ impl RetouchApp {
                             hw.ram_gb
                         )).size(12.0).color(TEXT_PRIMARY));
                         ui.label(egui::RichText::new(format!(
-                            "{} GPU  ·  Recommended tier: {}",
-                            if hw.gpu_discrete { "Dedicated" } else { "Integrated / basic" },
+                            "{}  ·  Recommended tier: {}",
+                            if hw.gpu_discrete { "Dedicated GPU" } else if hw.gpu_software { "No GPU (software rendering)" } else { "Integrated GPU" },
                             hw.recommended_tier().label()
                         )).size(11.5).color(TEXT_MUTED));
                     });
@@ -327,6 +330,9 @@ impl RetouchApp {
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     if installed {
                                         ui.label(egui::RichText::new("Installed").size(11.5).color(ACCENT));
+                                    } else if m.url.is_empty() {
+                                        ui.label(egui::RichText::new("Missing (reinstall the app)").size(11.5)
+                                            .color(egui::Color32::from_rgb(240, 110, 90)));
                                     } else if dl.0 == Some(m.id) {
                                         let frac = if dl.2 > 0 { dl.1 as f32 / dl.2 as f32 } else { 0.0 };
                                         ui.add(egui::ProgressBar::new(frac).desired_width(120.0).show_percentage());
@@ -355,7 +361,11 @@ impl RetouchApp {
                                 .color(egui::Color32::from_rgb(240, 110, 90)));
                         }
                         ui.horizontal(|ui| {
-                            let missing: Vec<ModelId> = MODELS.iter().filter(|m| !models::is_installed(m.id)).map(|m| m.id).collect();
+                            let missing: Vec<ModelId> = MODELS
+                                .iter()
+                                .filter(|m| !m.url.is_empty() && !models::is_installed(m.id))
+                                .map(|m| m.id)
+                                .collect();
                             if !missing.is_empty()
                                 && ui.add_enabled(dl.0.is_none(), egui::Button::new("Download all missing")).clicked()
                             {

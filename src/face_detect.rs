@@ -133,12 +133,14 @@ fn shared_env() -> Result<ort::environment::Environment> {
     if let Some(e) = ENV.get() {
         return Ok(e.clone());
     }
+    crate::bundle::preload_ort_dependencies();
     let ort_dll = [
+        crate::bundle::file("runtime/onnxruntime.dll").unwrap_or_default(),
         PathBuf::from("onnxruntime.dll"),
         PathBuf::from("C:\\Windows\\System32\\onnxruntime.dll"),
     ]
     .into_iter()
-    .find(|p| p.exists())
+    .find(|p| !p.as_os_str().is_empty() && p.exists())
     .unwrap_or_else(|| PathBuf::from("C:\\Windows\\System32\\onnxruntime.dll"));
     let env = ort::init_from(ort_dll)
         .map_err(|e| anyhow::anyhow!("{e}"))?
@@ -158,7 +160,11 @@ pub fn build_session(path: &std::path::Path, use_gpu: bool, threads: usize) -> R
             let b = Session::builder(&env).map_err(|e| anyhow::anyhow!("{e}"))?;
             let b = b.with_memory_pattern(false).map_err(|e| anyhow::anyhow!("{e}"))?;
             let mut b = b
-                .with_execution_providers([ort::ep::DirectML::default().build().error_on_failure()])
+                .with_execution_providers([ort::ep::DirectML::default()
+                    // Dedicated GPU on laptops / desktops with both an iGPU and a dGPU.
+                    .with_performance_preference(ort::ep::directml::PerformancePreference::HighPerformance)
+                    .build()
+                    .error_on_failure()])
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
             b.commit_from_file(path).map_err(|e| anyhow::anyhow!("{e}"))
         })();

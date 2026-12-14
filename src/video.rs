@@ -1,5 +1,4 @@
 use anyhow::{Context, Result};
-use serde::Deserialize;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -16,8 +15,21 @@ pub struct VideoInfo {
 }
 
 fn find_binary(name: &str) -> PathBuf {
+    // 0. Shipped inside the single-file build.
+    if let Some(p) = crate::bundle::file(&format!("runtime/{name}.exe")) {
+        return p;
+    }
+    // 0b. Next to the executable (portable folder build).
+    if let Some(p) = std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(|d| d.join(format!("{name}.exe"))))
+        .filter(|p| p.exists())
+    {
+        return p;
+    }
+
     // 1. Check PATH via `where.exe`
-    if let Ok(out) = Command::new("where.exe").arg(name).output() {
+    if let Ok(out) = hidden(Command::new("where.exe")).arg(name).output() {
         if out.status.success() {
             let s = String::from_utf8_lossy(&out.stdout);
             if let Some(first) = s.lines().next() {
@@ -52,86 +64,125 @@ fn find_binary(name: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-#[derive(Deserialize)]
-struct FfprobeOutput {
-    streams: Vec<FfprobeStream>,
-    format: FfprobeFormat,
+/// The app is a GUI program: never flash a console window for helper processes.
+fn hidden(mut cmd: Command) -> Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
 }
 
-#[derive(Deserialize)]
-struct FfprobeStream {
-    codec_type: Option<String>,
-    width: Option<u32>,
-    height: Option<u32>,
-    r_frame_rate: Option<String>,
-    nb_frames: Option<String>,
+/// `ffmpeg` command with no console window.
+fn ffmpeg_command() -> Command {
+    hidden(Command::new(find_binary("ffmpeg")))
 }
 
-#[derive(Deserialize)]
-struct FfprobeFormat {
-    duration: Option<String>,
-}
-
-fn parse_fps(s: &str) -> f64 {
-    if let Some((num, den)) = s.split_once('/') {
-        let n: f64 = num.parse().unwrap_or(30.0);
-        let d: f64 = den.parse().unwrap_or(1.0);
-        if d > 0.0 {
-            return n / d;
+/// Parse the stream summary that `ffmpeg -i <file>` prints (only ffmpeg is shipped, not ffprobe).
+pub(crate) fn parse_ffmpeg_info(text: &str) -> Result<(u32, u32, f64, f64, bool)> {
+    let mut duration = 0.0;
+    let mut video: Option<(u32, u32, f64)> = None;
+    let mut has_audio = false;
+    let mut rotation = 0.0f64;
+    let mut in_video = false;
+    for line in text.lines() {
+        let l = line.trim();
+        if let Some(rest) = l.strip_prefix("Duration:") {
+            let t = rest.trim().split(',').next().unwrap_or("").trim();
+            let parts: Vec<f64> = t.split(':').filter_map(|x| x.parse().ok()).collect();
+            if parts.len() == 3 {
+                duration = parts[0] * 3600.0 + parts[1] * 60.0 + parts[2];
+            }
+        } else if l.starts_with("Stream #") {
+            in_video = false;
+            if l.contains(": Audio:") {
+                has_audio = true;
+            } else if l.contains(": Video:") && video.is_none() && !l.contains("attached pic") {
+                in_video = true;
+                let body = &l[l.find(": Video:").unwrap() + 8..];
+                // Split at commas that are not inside parentheses.
+                let mut fields = Vec::new();
+                let (mut depth, mut cur) = (0i32, String::new());
+                for c in body.chars() {
+                    match c {
+                        '(' => depth += 1,
+                        ')' => depth -= 1,
+                        ',' if depth == 0 => {
+                            fields.push(std::mem::take(&mut cur));
+                            continue;
+                        }
+                        _ => {}
+                    }
+                    cur.push(c);
+                }
+                fields.push(cur);
+                let mut wh = None;
+                let (mut fps, mut tbr) = (None, None);
+                for f in &fields {
+                    let f = f.trim();
+                    let first = f.split_whitespace().next().unwrap_or("");
+                    if wh.is_none() {
+                        if let Some((a, b)) = first.split_once('x') {
+                            if let (Ok(w), Ok(h)) = (a.parse::<u32>(), b.parse::<u32>()) {
+                                if w >= 2 && h >= 2 {
+                                    wh = Some((w, h));
+                                }
+                            }
+                        }
+                    }
+                    if let Some(v) = f.strip_suffix(" fps") {
+                        fps = parse_rate(v);
+                    } else if let Some(v) = f.strip_suffix(" tbr") {
+                        tbr = parse_rate(v);
+                    }
+                }
+                let (w, h) = wh.context("Could not read the video size")?;
+                video = Some((w, h, tbr.or(fps).unwrap_or(30.0)));
+            }
+        } else if in_video && l.contains("rotation of") {
+            // "displaymatrix: rotation of -90.00 degrees"
+            if let Some(v) = l.split("rotation of").nth(1).and_then(|r| r.split_whitespace().next()) {
+                rotation = v.parse().unwrap_or(0.0);
+            }
+        } else if in_video && l.starts_with("rotate") {
+            if let Some(v) = l.split(':').nth(1) {
+                rotation = v.trim().parse().unwrap_or(0.0);
+            }
         }
     }
-    s.parse().unwrap_or(30.0)
+    let (mut w, mut h, fps) = video.context("No video stream found")?;
+    // ffmpeg auto-rotates frames on decode, so report the displayed size.
+    let quarter = ((rotation / 90.0).round() as i64).rem_euclid(4);
+    if quarter == 1 || quarter == 3 {
+        std::mem::swap(&mut w, &mut h);
+    }
+    Ok((w, h, fps.clamp(1.0, 240.0), duration, has_audio))
+}
+
+fn parse_rate(s: &str) -> Option<f64> {
+    let s = s.trim();
+    let v = if let Some(k) = s.strip_suffix('k') {
+        k.parse::<f64>().ok()? * 1000.0
+    } else {
+        s.parse::<f64>().ok()?
+    };
+    (v > 0.0).then_some(v)
 }
 
 pub fn probe_video(path: &Path) -> Result<VideoInfo> {
-    let ffprobe = find_binary("ffprobe");
-    let output = Command::new(&ffprobe)
-        .args([
-            "-v",
-            "quiet",
-            "-print_format",
-            "json",
-            "-show_format",
-            "-show_streams",
-        ])
+    let output = ffmpeg_command()
+        .args(["-hide_banner", "-i"])
         .arg(path)
+        .stdin(Stdio::null())
         .output()
-        .with_context(|| format!("Failed to run ffprobe at {:?}", ffprobe))?;
-
-    if !output.status.success() {
-        anyhow::bail!("ffprobe failed for {:?}", path);
-    }
-
-    let parsed: FfprobeOutput = serde_json::from_slice(&output.stdout)?;
-    let vstream = parsed
-        .streams
-        .iter()
-        .find(|s| s.codec_type.as_deref() == Some("video"))
-        .context("No video stream found")?;
-    let has_audio = parsed
-        .streams
-        .iter()
-        .any(|s| s.codec_type.as_deref() == Some("audio"));
-
-    let width = vstream.width.context("Missing video width")?;
-    let height = vstream.height.context("Missing video height")?;
-    let fps = vstream
-        .r_frame_rate
-        .as_deref()
-        .map(parse_fps)
-        .unwrap_or(30.0)
-        .clamp(1.0, 240.0);
-    let duration = parsed
-        .format
-        .duration
-        .as_deref()
-        .and_then(|d| d.parse::<f64>().ok())
-        .unwrap_or(0.0);
-    let total_frames = vstream
-        .nb_frames
-        .as_deref()
-        .and_then(|n| n.parse::<u64>().ok())
-        .unwrap_or_else(|| (duration * fps).round() as u64);
+        .context("Failed to run ffmpeg (video tools are missing)")?;
+    // `ffmpeg -i` without an output exits with an error; the info is on stderr.
+    let text = String::from_utf8_lossy(&output.stderr);
+    let (width, height, fps, duration, has_audio) = parse_ffmpeg_info(&text)
+        .with_context(|| format!("Not a supported video file: {}", path.display()))?;
+    let total_frames = (duration * fps).round() as u64;
 
     Ok(VideoInfo {
         path: path.to_path_buf(),
@@ -146,9 +197,8 @@ pub fn probe_video(path: &Path) -> Result<VideoInfo> {
 
 /// Decodes a single RGBA frame at `timestamp_sec` (for scrubbing / instant preview).
 pub fn decode_frame_at(info: &VideoInfo, timestamp_sec: f64) -> Result<Vec<u8>> {
-    let ffmpeg = find_binary("ffmpeg");
     let ts = format!("{:.3}", timestamp_sec.max(0.0));
-    let mut child = Command::new(&ffmpeg)
+    let mut child = ffmpeg_command()
         .args(["-ss", &ts, "-i"])
         .arg(&info.path)
         .args([
@@ -184,9 +234,8 @@ pub struct FrameStream {
 
 impl FrameStream {
     pub fn open(info: &VideoInfo, start_sec: f64) -> Result<Self> {
-        let ffmpeg = find_binary("ffmpeg");
-        let ts = format!("{:.3}", start_sec.max(0.0));
-        let child = Command::new(&ffmpeg)
+            let ts = format!("{:.3}", start_sec.max(0.0));
+        let child = ffmpeg_command()
             .args(["-ss", &ts, "-i"])
             .arg(&info.path)
             .args([
@@ -242,11 +291,10 @@ pub struct VideoEncoder {
 
 impl VideoEncoder {
     pub fn open(info: &VideoInfo, output_path: &Path) -> Result<Self> {
-        let ffmpeg = find_binary("ffmpeg");
-        let size = format!("{}x{}", info.width, info.height);
+            let size = format!("{}x{}", info.width, info.height);
         let fps = format!("{:.3}", info.fps);
 
-        let mut cmd = Command::new(&ffmpeg);
+        let mut cmd = ffmpeg_command();
         cmd.args([
             "-y",
             "-f",
@@ -306,5 +354,28 @@ impl VideoEncoder {
             anyhow::bail!("FFmpeg export failed: {}", err);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_ffmpeg_info;
+
+    #[test]
+    fn parses_ffmpeg_stream_info() {
+        let txt = "  Duration: 00:01:40.99, start: 0.000000, bitrate: 1365 kb/s
+  Stream #0:0[0x1](und): Video: h264 (High) (avc1 / 0x31637661), yuv420p(tv, bt709, progressive), 848x478, 1104 kb/s, 30.01 fps, 30 tbr, 90k tbn (default)
+  Stream #0:1[0x2](und): Audio: aac (LC) (mp4a / 0x6134706D), 48000 Hz, stereo, fltp, 256 kb/s (default)";
+        let (w, h, fps, d, a) = parse_ffmpeg_info(txt).unwrap();
+        assert_eq!((w, h), (848, 478));
+        assert!((fps - 30.0).abs() < 1e-6 && (d - 100.99).abs() < 1e-6 && a);
+
+        let rotated = "  Duration: 00:00:05.00, start: 0.000000, bitrate: 1 kb/s
+  Stream #0:0[0x1](und): Video: h264 (High) (avc1 / 0x31637661), yuv420p(tv, bt709, progressive), 1920x1080 [SAR 1:1 DAR 16:9], 29.97 fps, 29.97 tbr, 90k tbn (default)
+      Side data:
+        displaymatrix: rotation of -90.00 degrees";
+        let (w, h, fps, _, a) = parse_ffmpeg_info(rotated).unwrap();
+        assert_eq!((w, h), (1080, 1920));
+        assert!((fps - 29.97).abs() < 1e-6 && !a);
     }
 }

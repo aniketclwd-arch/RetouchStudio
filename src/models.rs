@@ -81,6 +81,9 @@ pub fn info(id: ModelId) -> &'static ModelInfo {
 
 /// Where downloaded models live.
 pub fn models_dir() -> PathBuf {
+    if let Ok(d) = std::env::var("RETOUCH_MODELS_DIR") {
+        return PathBuf::from(d); // used by tests
+    }
     let base = std::env::var("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|_| std::env::temp_dir());
@@ -91,12 +94,13 @@ pub fn models_dir() -> PathBuf {
 pub fn find(id: ModelId) -> Option<PathBuf> {
     let m = info(id);
     let mut candidates = vec![
+        crate::bundle::dir().map(|d| d.join("models").join(m.file)).unwrap_or_default(),
         PathBuf::from("assets/models").join(m.file),
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/models").join(m.file),
         models_dir().join(m.file),
     ];
     if let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())) {
-        candidates.insert(1, dir.join("assets/models").join(m.file));
+        candidates.insert(2, dir.join("assets/models").join(m.file));
     }
     candidates.into_iter().find(|p| match std::fs::metadata(p) {
         Ok(md) => m.size == 0 || md.len() == m.size,
@@ -204,4 +208,64 @@ fn download_blocking(id: ModelId, state: &SharedDownload) -> anyhow::Result<()> 
     }
     std::fs::rename(&part, dir.join(m.file))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod download_tests {
+    use super::*;
+
+    fn wait(state: &SharedDownload) {
+        let t0 = std::time::Instant::now();
+        while state.lock().unwrap().active.is_some() {
+            assert!(t0.elapsed().as_secs() < 900, "download timed out");
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+    }
+
+    /// Network test: `cargo test --release download -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn downloads_all_models_with_real_code_path() {
+        let dir = std::env::temp_dir().join(format!("retouch_dl_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::env::set_var("RETOUCH_MODELS_DIR", &dir);
+
+        let ids: Vec<ModelId> = MODELS.iter().filter(|m| !m.url.is_empty()).map(|m| m.id).collect();
+        let state = SharedDownload::default();
+        let t0 = std::time::Instant::now();
+        start_download_many(ids.clone(), state.clone());
+        let mut last = 0;
+        while state.lock().unwrap().active.is_some() {
+            let st = state.lock().unwrap().clone();
+            if st.done_bytes / 20_000_000 != last {
+                last = st.done_bytes / 20_000_000;
+                println!("  {:?}: {:.0}/{:.0} MB", st.active, st.done_bytes as f64 / 1e6, st.total_bytes as f64 / 1e6);
+            }
+            drop(st);
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            assert!(t0.elapsed().as_secs() < 900, "download timed out");
+        }
+        let st = state.lock().unwrap().clone();
+        assert!(st.error.is_none(), "error: {:?}", st.error);
+        assert_eq!(st.finished_count as usize, ids.len());
+        for id in &ids {
+            let p = dir.join(info(*id).file);
+            assert_eq!(std::fs::metadata(&p).unwrap().len(), info(*id).size, "{}", p.display());
+            assert!(!p.with_extension("onnx.part").exists());
+        }
+        println!("DOWNLOAD OK: {} models in {:.1}s", ids.len(), t0.elapsed().as_secs_f32());
+
+        // Failure path: target folder cannot be created (a file is in the way).
+        let blocker = dir.join("blocked");
+        std::fs::write(&blocker, b"x").unwrap();
+        std::env::set_var("RETOUCH_MODELS_DIR", blocker.join("sub"));
+        let state = SharedDownload::default();
+        start_download(ModelId::Scrfd, state.clone());
+        wait(&state);
+        let st = state.lock().unwrap().clone();
+        assert!(st.error.is_some() && st.finished_count == 0);
+        println!("DOWNLOAD ERROR REPORTED: {}", st.error.unwrap());
+        std::env::remove_var("RETOUCH_MODELS_DIR");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

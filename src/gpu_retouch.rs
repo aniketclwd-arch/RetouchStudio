@@ -146,12 +146,27 @@ pub struct RetouchGpu {
 impl RetouchGpu {
     pub fn new() -> Result<Self> {
         let instance = wgpu::Instance::default();
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: None,
-            force_fallback_adapter: false,
-        }))
-        .context("No compatible GPU adapter found for wgpu")?;
+        // Fastest GPU (dedicated over integrated). WGPU_ADAPTER_NAME can force a specific one.
+        let from_env = std::env::var("WGPU_ADAPTER_NAME")
+            .ok()
+            .and_then(|_| wgpu::util::initialize_adapter_from_env(&instance, None));
+        let adapter = from_env
+            .or_else(|| {
+                pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::HighPerformance,
+                    compatible_surface: None,
+                    force_fallback_adapter: false,
+                }))
+            })
+            .or_else(|| {
+                // No hardware adapter (no GPU driver, remote desktop, VM): use the software one.
+                pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::HighPerformance,
+                    compatible_surface: None,
+                    force_fallback_adapter: true,
+                }))
+            })
+            .context("No compatible GPU adapter found for wgpu")?;
 
         let (device, queue) = pollster::block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {
@@ -648,7 +663,7 @@ mod feature_check {
         if std::env::var("TEST_CPU").is_ok() {
             s.device = Device::Cpu;
         }
-        let hw = Hardware { cpu_cores: 8, ram_gb: 16.0, gpu_name: "test".into(), gpu_discrete: true };
+        let hw = Hardware { cpu_cores: 8, ram_gb: 16.0, gpu_name: "test".into(), gpu_discrete: true, gpu_software: false };
         AiConfig::resolve(&s, &hw)
     }
     use crate::face_detect::FaceDetectorOnnx;
