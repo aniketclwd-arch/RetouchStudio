@@ -113,7 +113,12 @@ struct Worker {
 
     info: Option<VideoInfo>,
     size: (u32, u32),
+    /// Timestamp of the frame on screen.
     time: f64,
+    /// Timestamp of the next frame the playback stream will deliver.
+    stream_time: f64,
+    /// Playback clock: wall time and video time when the stream was (re)started.
+    clock: (Instant, f64),
     raw: Option<Vec<u8>>,
     faces: Vec<crate::face_detect::FaceResult>,
     params: RetouchParams,
@@ -149,6 +154,8 @@ impl Worker {
             info: None,
             size: (0, 0),
             time: 0.0,
+            stream_time: 0.0,
+            clock: (Instant::now(), 0.0),
             raw: None,
             faces: Vec::new(),
             params: RetouchParams::preset_natural(),
@@ -328,8 +335,12 @@ impl Worker {
 
     fn detect(&mut self, frame: &[u8]) {
         let (w, h) = self.size;
+        let live = self.playing;
         self.faces = match self.detector.as_mut() {
-            Some(d) => d.detect(frame, w, h).faces,
+            Some(d) => {
+                d.live = live;
+                d.detect(frame, w, h).faces
+            }
             None => Vec::new(),
         };
     }
@@ -353,7 +364,11 @@ impl Worker {
         let frame_dur = 1.0 / info.fps.max(1.0);
         if self.stream.is_none() {
             match FrameStream::open(&info, self.time, self.size) {
-                Ok(s) => self.stream = Some(s),
+                Ok(s) => {
+                    self.stream = Some(s);
+                    self.stream_time = self.time;
+                    self.clock = (Instant::now(), self.time);
+                }
                 Err(e) => {
                     self.playing = false;
                     self.emit(Event::Error(format!("Playback error: {e:#}")));
@@ -362,16 +377,33 @@ impl Worker {
                 }
             }
         }
+        // Play in real time: when processing a frame takes longer than the frame lasts,
+        // drop the frames that are already late instead of slowing the video down.
+        let due = self.clock.1 + self.clock.0.elapsed().as_secs_f64();
         let mut buf = vec![0u8; (self.size.0 * self.size.1 * 4) as usize];
-        let got = self.stream.as_mut().map(|s| s.next_frame(&mut buf));
+        let mut got;
+        let mut frame_t;
+        let mut skipped = 0;
+        loop {
+            frame_t = self.stream_time;
+            got = self.stream.as_mut().map(|s| s.next_frame(&mut buf));
+            self.stream_time += frame_dur;
+            let late = frame_t + frame_dur <= due;
+            if matches!(got, Some(Ok(true))) && late && skipped < 120 {
+                skipped += 1;
+                continue;
+            }
+            break;
+        }
         match got {
             Some(Ok(true)) => {
+                self.time = frame_t.min(info.duration);
                 self.detect(&buf);
                 self.raw = Some(buf);
                 self.process_and_emit();
-                self.time = (self.time + frame_dur).min(info.duration);
-                // Keep real-time pace when we can; never queue up when processing is slower.
-                self.next_frame_at = (self.next_frame_at + Duration::from_secs_f64(frame_dur)).max(Instant::now());
+                // The next frame is due when its timestamp comes up on the clock.
+                let ahead = (self.stream_time - self.clock.1).max(0.0);
+                self.next_frame_at = self.clock.0 + Duration::from_secs_f64(ahead);
             }
             Some(Err(e)) => {
                 self.playing = false;

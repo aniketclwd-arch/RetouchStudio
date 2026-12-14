@@ -195,6 +195,47 @@ struct Track {
     /// AI face-parsing masks in ROI space (4 channels, f32), temporally smoothed.
     parsed: Option<Vec<f32>>,
     frames_since_parse: u32,
+    /// Latest unsmoothed landmarks (the box for the next frame is derived from these).
+    raw: Vec<[f32; 2]>,
+    score: f32,
+    /// Detector box relative to the landmark bounding box: centre offset and size, in
+    /// units of the landmark box size. Calibrated on every full detection.
+    box_rel: [f32; 4],
+}
+
+/// Run the full face detector on one frame in this many; in between, each face's box comes
+/// from its landmarks on the previous frame (much cheaper, and steadier).
+const DETECT_EVERY: u32 = 5;
+/// Minimum frames between face-parsing refreshes during live playback.
+const LIVE_PARSE_INTERVAL: u32 = 6;
+
+/// Centre and size of the bounding box of all landmarks.
+fn pts_bbox(pts: &[[f32; 2]]) -> ([f32; 2], [f32; 2]) {
+    let (mut a, mut b, mut c, mut d) = (1.0f32, 0.0f32, 1.0f32, 0.0f32);
+    for p in pts {
+        a = a.min(p[0]);
+        b = b.max(p[0]);
+        c = c.min(p[1]);
+        d = d.max(p[1]);
+    }
+    ([0.5 * (a + b), 0.5 * (c + d)], [(b - a).max(1e-4), (d - c).max(1e-4)])
+}
+
+fn box_rel(pts: &[[f32; 2]], bx: [f32; 4]) -> [f32; 4] {
+    let (c, s) = pts_bbox(pts);
+    [
+        (0.5 * (bx[0] + bx[2]) - c[0]) / s[0],
+        (0.5 * (bx[1] + bx[3]) - c[1]) / s[1],
+        (bx[2] - bx[0]) / s[0],
+        (bx[3] - bx[1]) / s[1],
+    ]
+}
+
+fn box_from_rel(pts: &[[f32; 2]], r: [f32; 4]) -> [f32; 4] {
+    let (c, s) = pts_bbox(pts);
+    let (cx, cy) = (c[0] + r[0] * s[0], c[1] + r[1] * s[1]);
+    let (hw, hh) = (0.5 * r[2] * s[0], 0.5 * r[3] * s[1]);
+    [cx - hw, cy - hh, cx + hw, cy + hh]
 }
 
 enum DetBackend {
@@ -210,6 +251,9 @@ pub struct FaceDetectorOnnx {
     parser: Option<Session>,
     cfg: AiConfig,
     tracks: Vec<Track>,
+    frames_since_detect: u32,
+    /// Live playback: trade mask refresh rate for frame rate (preview only, never export).
+    pub live: bool,
     /// Which parts actually run on the GPU (for the status display).
     pub gpu_active: bool,
 }
@@ -238,16 +282,43 @@ impl FaceDetectorOnnx {
             parser,
             cfg: cfg.clone(),
             tracks: Vec::new(),
+            frames_since_detect: 0,
+            live: false,
             gpu_active: det_gpu,
         })
     }
 
     pub fn reset(&mut self) {
         self.tracks.clear();
+        self.frames_since_detect = 0;
+    }
+
+    /// Landmarks for every current face, with boxes predicted from the previous frame.
+    /// `None` when a face was lost (the caller then runs the full detector).
+    fn track_inner(&mut self, rgba: &[u8], width: u32, height: u32) -> Option<Vec<(Vec<[f32; 2]>, f32, [f32; 4])>> {
+        let boxes: Vec<([f32; 4], f32)> = self
+            .tracks
+            .iter()
+            .map(|t| (box_from_rel(&t.raw, t.box_rel), t.score))
+            .collect();
+        let mut out = Vec::with_capacity(boxes.len());
+        for (bx, score) in boxes {
+            let pts = self.landmarks_for_box(rgba, width, height, bx).ok()??;
+            out.push((pts, score, bx));
+        }
+        Some(out)
     }
 
     pub fn detect(&mut self, rgba: &[u8], width: u32, height: u32) -> DetectionResult {
-        let dets = self.detect_inner(rgba, width, height).unwrap_or_default();
+        let can_track = !self.tracks.is_empty()
+            && self.tracks.iter().all(|t| t.missed == 0)
+            && self.frames_since_detect + 1 < DETECT_EVERY;
+        let tracked = if can_track { self.track_inner(rgba, width, height) } else { None };
+        let (dets, full) = match tracked {
+            Some(d) => (d, false),
+            None => (self.detect_inner(rgba, width, height).unwrap_or_default(), true),
+        };
+        self.frames_since_detect = if full { 0 } else { self.frames_since_detect + 1 };
 
         // Match detections to existing tracks by face-centre distance (relative to face size).
         let centre = |pts: &[[f32; 2]]| -> ([f32; 2], f32) {
@@ -261,7 +332,7 @@ impl FaceDetectorOnnx {
             ([0.5 * (a + b), 0.5 * (c + d)], (b - a).max(d - c).max(1e-3))
         };
         let mut pairs = Vec::new();
-        for (di, (pts, _)) in dets.iter().enumerate() {
+        for (di, (pts, _, _)) in dets.iter().enumerate() {
             let (dc, ds) = centre(pts);
             for (ti, t) in self.tracks.iter().enumerate() {
                 let (tc, _) = centre(&t.smoothed);
@@ -280,10 +351,15 @@ impl FaceDetectorOnnx {
             }
             det_used[di] = true;
             track_hit[ti] = true;
-            let (raw, score) = &dets[di];
+            let (raw, score, bx) = &dets[di];
             let t = &mut self.tracks[ti];
             t.smoothed = stabilize(&t.smoothed, raw);
             t.last = build_result(t.smoothed.clone(), *score);
+            t.raw = raw.clone();
+            if full {
+                t.score = *score;
+                t.box_rel = box_rel(raw, *bx);
+            }
             t.missed = 0;
             t.frames_since_parse += 1;
         }
@@ -295,10 +371,13 @@ impl FaceDetectorOnnx {
         }
         self.tracks.retain(|t| t.missed <= HOLD_FRAMES);
         // New faces.
-        for (di, (raw, score)) in dets.into_iter().enumerate() {
+        for (di, (raw, score, bx)) in dets.into_iter().enumerate() {
             if !det_used[di] && self.tracks.len() < self.cfg.max_faces {
                 self.tracks.push(Track {
                     last: build_result(raw.clone(), score),
+                    box_rel: box_rel(&raw, bx),
+                    raw: raw.clone(),
+                    score,
                     smoothed: raw,
                     missed: 0,
                     parsed: None,
@@ -309,12 +388,21 @@ impl FaceDetectorOnnx {
 
         // AI face parsing: replace landmark masks with pixel-accurate ones.
         if self.parser.is_some() {
-            let interval = self.cfg.parse_interval.max(1);
+            // During live playback refresh masks less often and one face per frame: the mask
+            // lives in face space and follows the landmarks, so it stays in place meanwhile.
+            let interval = if self.live {
+                self.cfg.parse_interval.max(LIVE_PARSE_INTERVAL)
+            } else {
+                self.cfg.parse_interval.max(1)
+            };
+            let mut refreshed = false;
             for ti in 0..self.tracks.len() {
                 if self.tracks[ti].missed > 0 {
                     continue;
                 }
-                if self.tracks[ti].parsed.is_none() || self.tracks[ti].frames_since_parse >= interval {
+                let due = self.tracks[ti].frames_since_parse >= interval && !(self.live && refreshed);
+                if self.tracks[ti].parsed.is_none() || due {
+                    refreshed = true;
                     let lm = self.tracks[ti].last.landmarks;
                     if let Ok(Some(newm)) = self.parse_face(rgba, width, height, &lm) {
                         let t = &mut self.tracks[ti];
@@ -353,7 +441,7 @@ impl FaceDetectorOnnx {
         rgba: &[u8],
         width: u32,
         height: u32,
-    ) -> Result<Vec<(Vec<[f32; 2]>, f32)>> {
+    ) -> Result<Vec<(Vec<[f32; 2]>, f32, [f32; 4])>> {
         if width < 16 || height < 16 || rgba.len() < (width * height * 4) as usize {
             return Ok(Vec::new());
         }
@@ -377,7 +465,7 @@ impl FaceDetectorOnnx {
         let mut out = Vec::new();
         for (score, bx) in keep {
             if let Some(pts) = self.landmarks_for_box(rgba, width, height, bx)? {
-                out.push((pts, score));
+                out.push((pts, score, bx));
             }
         }
         Ok(out)

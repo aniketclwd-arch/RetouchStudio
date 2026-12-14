@@ -2,7 +2,7 @@
 ; Build: see BUILDING.md ("Installer"). Output: dist\RetouchStudio-Setup-<version>.exe
 
 #define AppName "Retouch Studio"
-#define AppVersion "0.1.1"
+#define AppVersion "0.1.2"
 #define AppExe "RetouchStudio.exe"
 
 [Setup]

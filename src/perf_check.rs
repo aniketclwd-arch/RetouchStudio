@@ -23,6 +23,48 @@ fn cfg(tier: QualityTier, use_gpu: bool) -> AiConfig {
     c
 }
 
+/// Per-frame playback cost (decode / track / retouch) over 90 frames of PERF_VIDEOS[0].
+#[test]
+#[ignore]
+fn perf_playback() {
+    let Ok(list) = std::env::var("PERF_VIDEOS") else { return };
+    let v = list.split(';').next().unwrap();
+    let mut info = probe_video(std::path::Path::new(v)).unwrap();
+    if let Some(q) = std::env::var("PERF_ROTATE").ok().and_then(|s| s.parse().ok()) {
+        info = info.with_rotation(q);
+    }
+    let size = info.fit(1920);
+    let mut gpu = RetouchGpu::new().unwrap();
+    for (tier, use_gpu) in [(QualityTier::Lite, false), (QualityTier::Balanced, false), (QualityTier::Balanced, true)] {
+        let mut c = cfg(tier, use_gpu);
+        if tier == QualityTier::Balanced {
+            c.parse_interval = if use_gpu { 2 } else { 4 };
+        }
+        let mut det = FaceDetectorOnnx::new(&c).unwrap();
+        det.live = true;
+        let mut stream = crate::video::FrameStream::open(&info, 0.0, size).unwrap();
+        let mut buf = vec![0u8; (size.0 * size.1 * 4) as usize];
+        let (mut td, mut tt, mut tr) = (0.0, 0.0, 0.0);
+        let n = 90;
+        for _ in 0..n {
+            let t = Instant::now();
+            assert!(stream.next_frame(&mut buf).unwrap());
+            td += t.elapsed().as_secs_f64();
+            let t = Instant::now();
+            let d = det.detect(&buf, size.0, size.1);
+            tt += t.elapsed().as_secs_f64();
+            let t = Instant::now();
+            gpu.process_frame(&buf, size.0, size.1, &RetouchParams::preset_natural(), &d.faces).unwrap();
+            tr += t.elapsed().as_secs_f64();
+        }
+        let ms = |x: f64| x * 1000.0 / n as f64;
+        println!(
+            "{:?} gpu_ai={use_gpu} {}x{}: decode {:.1} ms  track {:.1} ms  retouch {:.1} ms  => {:.1} fps (video {:.0} fps)",
+            tier, size.0, size.1, ms(td), ms(tt), ms(tr), 1000.0 / (ms(td) + ms(tt) + ms(tr)), info.fps
+        );
+    }
+}
+
 #[test]
 #[ignore]
 fn perf_open() {
