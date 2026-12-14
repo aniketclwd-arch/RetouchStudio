@@ -20,6 +20,8 @@ const BG_CARD_HOVER: egui::Color32 = egui::Color32::from_rgb(42, 45, 55);
 const BORDER_SUBTLE: egui::Color32 = egui::Color32::from_rgb(46, 49, 58);
 const TEXT_PRIMARY: egui::Color32 = egui::Color32::from_rgb(240, 242, 246);
 const TEXT_MUTED: egui::Color32 = egui::Color32::from_rgb(142, 148, 164);
+/// Timeline strip for rendered preview frames.
+const RENDERED: egui::Color32 = egui::Color32::from_rgb(96, 200, 120);
 
 struct ExportStatus {
     running: bool,
@@ -65,6 +67,18 @@ pub struct RetouchApp {
     downloads: SharedDownload,
     seen_downloads: u32,
     faces: Vec<FaceOverlay>,
+    /// Cache generation and frame index on screen.
+    shown: Option<(u64, u32)>,
+    /// The frame for the current position is still being rendered.
+    frame_pending: bool,
+    /// Playback clock: wall time and video time when playback started.
+    play_clock: (Instant, f64),
+    /// Playback reached the end (Play starts over).
+    at_end: bool,
+    sent_playhead: Option<(u32, bool)>,
+    /// Rendered parts of the video as fractions of its length, for the timeline.
+    render_ranges: Vec<(f32, f32)>,
+    rendered_frac: f32,
 
     preview_tex: Option<egui::TextureHandle>,
     before_tex: Option<egui::TextureHandle>,
@@ -116,6 +130,13 @@ impl RetouchApp {
             downloads: SharedDownload::default(),
             seen_downloads: 0,
             faces: Vec::new(),
+            shown: None,
+            frame_pending: false,
+            play_clock: (Instant::now(), 0.0),
+            at_end: false,
+            sent_playhead: None,
+            render_ranges: Vec::new(),
+            rendered_frac: 0.0,
             preview_tex: None,
             before_tex: None,
             params: RetouchParams::preset_natural(),
@@ -167,15 +188,17 @@ impl RetouchApp {
         format!("AI: {} · {}{}", self.ai_cfg.tier.label(), dev, restore)
     }
 
-    /// Apply everything the preview worker has sent since the last frame.
+    /// Apply what the preview worker reported, advance the playback clock and show the
+    /// rendered frame for the current position.
     fn poll_preview(&mut self, ctx: &egui::Context) {
-        let mut latest_frame = None;
         while let Some(ev) = self.preview.try_recv() {
             match ev {
                 Event::Opened(Ok(info)) => {
                     self.opening = false;
                     self.status_msg = video_summary(&info);
                     self.current_time = 0.0;
+                    self.at_end = false;
+                    self.shown = None;
                     self.video = Some(info);
                 }
                 Event::Opened(Err(e)) => {
@@ -186,8 +209,6 @@ impl RetouchApp {
                     self.status_msg = video_summary(&info);
                     self.video = Some(info);
                 }
-                Event::Frame(f) => latest_frame = Some(f),
-                Event::Ended => self.playing = false,
                 Event::Models(m) => {
                     self.models_loading = false;
                     self.ai_cfg = m.cfg;
@@ -200,27 +221,84 @@ impl RetouchApp {
                 Event::Error(e) => self.status_msg = e,
             }
         }
-        // Only the newest frame is worth uploading.
-        if let Some(f) = latest_frame {
-            if self.playing {
-                self.current_time = f.time;
+        let Some(info) = self.video.clone() else { return };
+        let fps = info.fps.max(1.0);
+
+        let (total, ranges, rendered) = {
+            let c = self.preview.cache();
+            (c.total.max(1), c.ranges(), c.rendered())
+        };
+
+        // Real-time clock: the video always plays at its own speed.
+        if self.playing {
+            let t = self.playback_time();
+            let end = total as f64 / fps;
+            if t >= end {
+                self.playing = false;
+                self.at_end = true;
+                self.current_time = ((total - 1) as f64 / fps).min(info.duration);
+            } else {
+                self.current_time = t;
             }
-            let before = egui::ColorImage::from_rgba_unmultiplied(f.size, &f.before);
-            let after = egui::ColorImage::from_rgba_unmultiplied(f.size, &f.after);
-            match (&mut self.before_tex, &mut self.preview_tex) {
-                (Some(b), Some(a)) if b.size() == f.size => {
-                    b.set(before, Default::default());
-                    a.set(after, Default::default());
-                }
-                _ => {
-                    self.before_tex = Some(ctx.load_texture("before_frame", before, Default::default()));
-                    self.preview_tex = Some(ctx.load_texture("after_frame", after, Default::default()));
+            ctx.request_repaint();
+        }
+        let idx = self.frame_index(self.current_time, total);
+        if self.sent_playhead != Some((idx, self.playing)) {
+            self.sent_playhead = Some((idx, self.playing));
+            self.preview.send(Cmd::Playhead { frame: idx, playing: self.playing });
+        }
+
+        // Show the frame for this position once it is rendered.
+        let (gen, cached) = {
+            let c = self.preview.cache();
+            (c.gen, c.get(idx))
+        };
+        if self.shown != Some((gen, idx)) {
+            if let Some(f) = cached {
+                if let Some((before, after)) = f.decode() {
+                    let before = egui::ColorImage::from_rgba_unmultiplied(f.size, &before);
+                    let after = egui::ColorImage::from_rgba_unmultiplied(f.size, &after);
+                    match (&mut self.before_tex, &mut self.preview_tex) {
+                        (Some(b), Some(a)) if b.size() == f.size => {
+                            b.set(before, Default::default());
+                            a.set(after, Default::default());
+                        }
+                        _ => {
+                            self.before_tex = Some(ctx.load_texture("before_frame", before, Default::default()));
+                            self.preview_tex = Some(ctx.load_texture("after_frame", after, Default::default()));
+                        }
+                    }
+                    self.faces = f.faces.clone();
+                    self.shown = Some((gen, idx));
                 }
             }
-            self.faces = f.faces;
+        }
+        self.frame_pending = self.shown != Some((gen, idx));
+
+        self.rendered_frac = rendered as f32 / total as f32;
+        self.render_ranges = ranges
+            .into_iter()
+            .map(|(a, b)| (a as f32 / total as f32, b as f32 / total as f32))
+            .collect();
+        if self.rendered_frac < 1.0 && !self.playing {
+            // Keep the rendered-range bar moving while the worker renders ahead.
+            ctx.request_repaint_after(Duration::from_millis(200));
         }
     }
 
+    /// Position of the playback clock (or the paused position).
+    fn playback_time(&self) -> f64 {
+        if self.playing {
+            self.play_clock.1 + self.play_clock.0.elapsed().as_secs_f64()
+        } else {
+            self.current_time
+        }
+    }
+
+    fn frame_index(&self, t: f64, total: u32) -> u32 {
+        let fps = self.video.as_ref().map(|v| v.fps.max(1.0)).unwrap_or(30.0);
+        ((t * fps + 1e-6).floor().max(0.0) as u32).min(total.saturating_sub(1))
+    }
     fn poll_downloads(&mut self, ctx: &egui::Context) {
         let (active, finished, err) = {
             let d = self.downloads.lock().unwrap();
@@ -471,8 +549,8 @@ impl RetouchApp {
             return;
         };
         self.playing = false;
+        self.at_end = false;
         self.current_time = t.clamp(0.0, info.duration.max(0.0));
-        self.preview.send(Cmd::Seek(self.current_time));
     }
 
     fn toggle_play(&mut self) {
@@ -480,19 +558,19 @@ impl RetouchApp {
             return;
         };
         if self.playing {
+            self.current_time = self.playback_time().min(info.duration);
             self.playing = false;
-            self.preview.send(Cmd::Pause);
         } else {
-            // At the end: start over.
-            if self.current_time >= info.duration - 1.0 / info.fps.max(1.0) {
+            // Finished (or parked on the last frame): play again from the start.
+            let total = self.preview.cache().total.max(1);
+            if self.at_end || self.frame_index(self.current_time, total) + 1 >= total {
                 self.current_time = 0.0;
-                self.preview.send(Cmd::Seek(0.0));
             }
+            self.at_end = false;
+            self.play_clock = (Instant::now(), self.current_time);
             self.playing = true;
-            self.preview.send(Cmd::Play);
         }
     }
-
     /// Turn the video by quarter clockwise quarter turns (3 = 90° counter-clockwise).
     fn rotate_by(&mut self, quarter: u8) {
         if let Some(info) = &self.video {
@@ -1276,7 +1354,7 @@ impl eframe::App for RetouchApp {
 
                         ui.add_space(8.0);
                         let avail_w = (ui.available_width() - 130.0).max(120.0);
-                        if let Some(t) = timeline_scrubber(ui, avail_w, self.current_time, info.duration) {
+                        if let Some(t) = timeline_scrubber(ui, avail_w, self.current_time, info.duration, &self.render_ranges) {
                             self.playing = false;
                             self.seek_to(t);
                         }
@@ -1458,7 +1536,7 @@ impl eframe::App for RetouchApp {
                 }
 
                 // The worker is preparing a new still frame (open / seek / slider change).
-                if (self.opening || self.preview.busy()) && !self.playing {
+                if (self.opening || self.frame_pending) && !self.playing {
                     let badge = egui::Rect::from_min_size(
                         egui::pos2(img_rect.max.x - 128.0, img_rect.min.y + 10.0),
                         egui::vec2(118.0, 26.0),
@@ -1472,7 +1550,7 @@ impl eframe::App for RetouchApp {
                                 ui.horizontal(|ui| {
                                     ui.add(egui::Spinner::new().size(12.0).color(ACCENT));
                                     ui.label(
-                                        egui::RichText::new(if self.opening { "Opening…" } else { "Processing…" })
+                                        egui::RichText::new(if self.opening { "Opening…" } else { "Rendering…" })
                                             .size(11.5)
                                             .color(TEXT_PRIMARY),
                                     );
@@ -1595,7 +1673,7 @@ impl eframe::App for RetouchApp {
                                         }
                                         ui.add_space(8.0);
                                         let w = (ui.available_width() - 330.0).max(120.0);
-                                        if let Some(t) = timeline_scrubber(ui, w, self.current_time, info.duration) {
+                                        if let Some(t) = timeline_scrubber(ui, w, self.current_time, info.duration, &self.render_ranges) {
                                             self.playing = false;
                                             self.seek_to(t);
                                         }
@@ -1872,7 +1950,7 @@ fn slider_hint(label: &str) -> Option<&'static str> {
 }
 
 /// Styled timeline scrubber. Returns a new time when the user clicks or drags.
-fn timeline_scrubber(ui: &mut egui::Ui, width: f32, current: f64, duration: f64) -> Option<f64> {
+fn timeline_scrubber(ui: &mut egui::Ui, width: f32, current: f64, duration: f64, rendered: &[(f32, f32)]) -> Option<f64> {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 26.0), egui::Sense::click_and_drag());
     let painter = ui.painter();
     let track = egui::Rect::from_min_max(
@@ -1883,6 +1961,14 @@ fn timeline_scrubber(ui: &mut egui::Ui, width: f32, current: f64, duration: f64)
     let frac = if duration > 0.0 { (current / duration).clamp(0.0, 1.0) as f32 } else { 0.0 };
     let x = track.min.x + frac * track.width();
     painter.rect_filled(egui::Rect::from_min_max(track.min, egui::pos2(x, track.max.y)), 3.0, ACCENT);
+    // Rendered (ready to play smoothly) parts, as a strip under the track.
+    for &(a, b) in rendered {
+        let strip = egui::Rect::from_min_max(
+            egui::pos2(track.min.x + a * track.width(), track.max.y + 3.0),
+            egui::pos2(track.min.x + b * track.width(), track.max.y + 6.0),
+        );
+        painter.rect_filled(strip, 1.0, RENDERED);
+    }
     // playhead
     painter.rect_filled(
         egui::Rect::from_center_size(egui::pos2(x, rect.center().y), egui::vec2(3.0, 20.0)),

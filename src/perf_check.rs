@@ -65,6 +65,26 @@ fn perf_playback() {
     }
 }
 
+/// JPEG round trip of a real 720p frame (render cache storage cost).
+#[test]
+#[ignore]
+fn perf_jpeg() {
+    let Ok(list) = std::env::var("PERF_VIDEOS") else { return };
+    let info = probe_video(std::path::Path::new(list.split(';').next().unwrap())).unwrap();
+    let size = info.fit(1920);
+    let frame = decode_frame_at(&info, 1.0, size).unwrap();
+    for q in [80u8, 90] {
+        let t = Instant::now();
+        let jpg = crate::preview::encode_jpeg(&frame, size.0, size.1, q);
+        let te = t.elapsed();
+        let t = Instant::now();
+        let back = crate::preview::decode_jpeg(&jpg).unwrap();
+        let td = t.elapsed();
+        assert_eq!(back.len(), frame.len());
+        println!("q{q} {}x{}: {} KB  encode {:?}  decode {:?}", size.0, size.1, jpg.len() / 1024, te, td);
+    }
+}
+
 #[test]
 #[ignore]
 fn perf_open() {

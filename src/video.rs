@@ -251,6 +251,7 @@ pub fn probe_video(path: &Path) -> Result<VideoInfo> {
 }
 
 /// Decodes a single RGBA frame of `size` at `timestamp_sec` (for scrubbing / instant preview).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn decode_frame_at(info: &VideoInfo, timestamp_sec: f64, size: (u32, u32)) -> Result<Vec<u8>> {
     let mut child = decoder_command(info, timestamp_sec, size)
         .args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgba", "-v", "error", "pipe:1"])

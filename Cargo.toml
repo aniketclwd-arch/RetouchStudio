@@ -1,6 +1,6 @@
 [package]
 name = "capcut_retouch"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2021"
 description = "Offline Pure Rust Video Face Retouch Studio inspired by CapCut"
 

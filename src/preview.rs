@@ -1,54 +1,125 @@
-//! Background preview pipeline.
+//! Background preview renderer.
 //!
-//! Opening a video, decoding, face tracking, AI restore and the retouch shader all run on
-//! this worker thread, never on the UI thread, so the window stays responsive even on slow
-//! machines (software rendering, CPU-only AI, 4K phone footage). The preview is decoded at a
-//! reduced size; export (see `app.rs`) always works at full resolution.
+//! Decoding, face tracking, AI restore and the retouch shader run on a worker thread, never on
+//! the UI thread. The worker renders frames ahead of the playhead into a cache (JPEG in memory,
+//! like an editor's "render preview"). The UI plays from that cache on a real-time clock, so
+//! rendered parts play smoothly at full speed; where rendering has not caught up the clock
+//! still runs at normal speed and frames are skipped. The timeline shows what is rendered.
 //!
-//! Commands are coalesced: while the worker is busy, only the newest seek / parameter change
-//! is acted on, so dragging the timeline or a slider never queues up stale work.
+//! Any change that affects the picture (parameters, rotation, models) empties the cache and
+//! rendering restarts at the playhead. Export (see `app.rs`) works at full resolution and does
+//! not use the cache.
 
-use crate::face_detect::{FaceDetectorOnnx, FaceLandmarks};
+use crate::face_detect::{FaceDetectorOnnx, FaceLandmarks, FaceResult};
 use crate::gpu_retouch::RetouchGpu;
 use crate::restore::FaceRestorer;
 use crate::retouch::RetouchParams;
 use crate::settings::{AiConfig, RestorePreview};
-use crate::video::{decode_frame_at, probe_video, FrameStream, VideoInfo};
+use crate::video::{probe_video, FrameStream, VideoInfo};
 use eframe::egui;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
+use std::sync::{Arc, Mutex, MutexGuard};
 
-/// Long edge of the preview frame. Export ignores this.
+/// Long edge of preview frames. Export ignores this.
 const PREVIEW_EDGE: u32 = 1920;
 /// Long edge when the retouch shader runs on the CPU (WARP software renderer).
 const PREVIEW_EDGE_SOFTWARE: u32 = 1280;
+const JPEG_QUALITY: u8 = 88;
+/// Memory for rendered frames.
+const CACHE_BUDGET: usize = 768 << 20;
+/// When playback overtakes rendering, restart rendering this far ahead of the playhead.
+const CATCH_UP_LEAD_SECS: f64 = 0.4;
+const ENCODER_THREADS: usize = 2;
 
 pub enum Cmd {
     Open(PathBuf),
-    Seek(f64),
-    Play,
-    Pause,
-    Params(RetouchParams, RestorePreview),
     Rotate(u8),
+    Params(RetouchParams, RestorePreview),
     LoadModels(AiConfig),
+    /// Where the UI is (frame index) and whether it is playing.
+    Playhead { frame: u32, playing: bool },
 }
 
 /// Face data the UI needs (tracking status and the mesh overlay).
+#[derive(Clone)]
 pub struct FaceOverlay {
     pub confidence: f32,
     pub points_106: Vec<[f32; 2]>,
     pub landmarks: FaceLandmarks,
 }
 
-pub struct Frame {
-    pub time: f64,
+pub struct CachedFrame {
     pub size: [usize; 2],
-    pub before: Vec<u8>,
-    pub after: Vec<u8>,
+    before: Vec<u8>,
+    after: Vec<u8>,
     pub faces: Vec<FaceOverlay>,
+}
+
+impl CachedFrame {
+    /// (before, after) as RGBA.
+    pub fn decode(&self) -> Option<(Vec<u8>, Vec<u8>)> {
+        Some((decode_jpeg(&self.before)?, decode_jpeg(&self.after)?))
+    }
+}
+
+/// Rendered preview frames, shared between the worker, its encoders and the UI.
+#[derive(Default)]
+pub struct Cache {
+    /// Bumped whenever the picture changes; frames from older generations are discarded.
+    pub gen: u64,
+    frames: HashMap<u32, Arc<CachedFrame>>,
+    bytes: usize,
+    /// Number of frames in the video (lowered if decoding ends early).
+    pub total: u32,
+}
+
+impl Cache {
+    pub fn get(&self, i: u32) -> Option<Arc<CachedFrame>> {
+        self.frames.get(&i).cloned()
+    }
+
+    pub fn has(&self, i: u32) -> bool {
+        self.frames.contains_key(&i)
+    }
+
+    pub fn rendered(&self) -> usize {
+        self.frames.len()
+    }
+
+    /// Rendered frames as sorted runs `[start, end)`.
+    pub fn ranges(&self) -> Vec<(u32, u32)> {
+        let mut keys: Vec<u32> = self.frames.keys().copied().collect();
+        keys.sort_unstable();
+        let mut runs: Vec<(u32, u32)> = Vec::new();
+        for k in keys {
+            match runs.last_mut() {
+                Some(r) if r.1 == k => r.1 = k + 1,
+                _ => runs.push((k, k + 1)),
+            }
+        }
+        runs
+    }
+
+    fn clear(&mut self) {
+        self.frames.clear();
+        self.bytes = 0;
+    }
+
+    fn insert(&mut self, i: u32, f: CachedFrame) {
+        let n = f.before.len() + f.after.len();
+        if let Some(old) = self.frames.insert(i, Arc::new(f)) {
+            self.bytes -= old.before.len() + old.after.len();
+        }
+        self.bytes += n;
+    }
+
+    fn remove(&mut self, i: u32) {
+        if let Some(old) = self.frames.remove(&i) {
+            self.bytes -= old.before.len() + old.after.len();
+        }
+    }
 }
 
 pub struct ModelsLoaded {
@@ -63,8 +134,6 @@ pub struct ModelsLoaded {
 pub enum Event {
     Opened(Result<VideoInfo, String>),
     Rotated(VideoInfo),
-    Frame(Frame),
-    Ended,
     Models(ModelsLoaded),
     Error(String),
 }
@@ -72,20 +141,52 @@ pub enum Event {
 pub struct PreviewWorker {
     tx: Sender<Cmd>,
     rx: Receiver<Event>,
-    busy: Arc<AtomicBool>,
+    cache: Arc<Mutex<Cache>>,
 }
 
 impl PreviewWorker {
     pub fn start(gpu: Option<RetouchGpu>, ctx: egui::Context) -> Self {
         let (tx, cmd_rx) = mpsc::channel();
         let (ev_tx, rx) = mpsc::channel();
-        let busy = Arc::new(AtomicBool::new(false));
-        let busy2 = Arc::clone(&busy);
+        let cache = Arc::new(Mutex::new(Cache::default()));
+
+        // JPEG encoders: turn rendered RGBA into compact cache entries in parallel.
+        let (enc_tx, enc_rx) = mpsc::sync_channel::<EncodeJob>(ENCODER_THREADS);
+        let enc_rx = Arc::new(Mutex::new(enc_rx));
+        for n in 0..ENCODER_THREADS {
+            let rx = Arc::clone(&enc_rx);
+            let cache = Arc::clone(&cache);
+            let ctx = ctx.clone();
+            std::thread::Builder::new()
+                .name(format!("preview-jpeg-{n}"))
+                .spawn(move || loop {
+                    let job = match rx.lock().unwrap().recv() {
+                        Ok(j) => j,
+                        Err(_) => return,
+                    };
+                    let (w, h) = (job.size[0] as u32, job.size[1] as u32);
+                    let frame = CachedFrame {
+                        size: job.size,
+                        before: encode_jpeg(&job.before, w, h, JPEG_QUALITY),
+                        after: encode_jpeg(&job.after, w, h, JPEG_QUALITY),
+                        faces: job.faces,
+                    };
+                    let mut c = cache.lock().unwrap();
+                    if c.gen == job.gen {
+                        c.insert(job.idx, frame);
+                        drop(c);
+                        ctx.request_repaint();
+                    }
+                })
+                .expect("spawn encoder thread");
+        }
+
+        let worker_cache = Arc::clone(&cache);
         std::thread::Builder::new()
             .name("preview".into())
-            .spawn(move || Worker::new(gpu, cmd_rx, ev_tx, ctx, busy2).run())
+            .spawn(move || Worker::new(gpu, cmd_rx, ev_tx, ctx, worker_cache, enc_tx).run())
             .expect("spawn preview thread");
-        Self { tx, rx, busy }
+        Self { tx, rx, cache }
     }
 
     pub fn send(&self, cmd: Cmd) {
@@ -96,10 +197,18 @@ impl PreviewWorker {
         self.rx.try_recv().ok()
     }
 
-    /// True while a still frame (open / seek / settings change) is being prepared.
-    pub fn busy(&self) -> bool {
-        self.busy.load(Ordering::Relaxed)
+    pub fn cache(&self) -> MutexGuard<'_, Cache> {
+        self.cache.lock().unwrap()
     }
+}
+
+struct EncodeJob {
+    gen: u64,
+    idx: u32,
+    size: [usize; 2],
+    before: Vec<u8>,
+    after: Vec<u8>,
+    faces: Vec<FaceOverlay>,
 }
 
 struct Worker {
@@ -109,30 +218,23 @@ struct Worker {
     rx: Receiver<Cmd>,
     tx: Sender<Event>,
     ctx: egui::Context,
-    busy: Arc<AtomicBool>,
+    cache: Arc<Mutex<Cache>>,
+    enc_tx: SyncSender<EncodeJob>,
 
     info: Option<VideoInfo>,
     size: (u32, u32),
-    /// Timestamp of the frame on screen.
-    time: f64,
-    /// Timestamp of the next frame the playback stream will deliver.
-    stream_time: f64,
-    /// Playback clock: wall time and video time when the stream was (re)started.
-    clock: (Instant, f64),
-    raw: Option<Vec<u8>>,
-    faces: Vec<crate::face_detect::FaceResult>,
     params: RetouchParams,
     restore_preview: RestorePreview,
+    gen: u64,
+    playhead: u32,
     playing: bool,
     stream: Option<FrameStream>,
-    next_frame_at: Instant,
-}
-
-/// What a batch of commands asks for once they have all been applied.
-#[derive(Default)]
-struct Todo {
-    decode_at: Option<f64>,
-    process: bool,
+    /// Index of the next frame `stream` delivers.
+    stream_pos: u32,
+    /// Last frame given to the face tracker (tracking restarts after a jump).
+    tracked: Option<u32>,
+    /// Rendered frames still being encoded.
+    inflight: HashSet<u32>,
 }
 
 impl Worker {
@@ -141,7 +243,8 @@ impl Worker {
         rx: Receiver<Cmd>,
         tx: Sender<Event>,
         ctx: egui::Context,
-        busy: Arc<AtomicBool>,
+        cache: Arc<Mutex<Cache>>,
+        enc_tx: SyncSender<EncodeJob>,
     ) -> Self {
         Self {
             gpu,
@@ -150,19 +253,19 @@ impl Worker {
             rx,
             tx,
             ctx,
-            busy,
+            cache,
+            enc_tx,
             info: None,
             size: (0, 0),
-            time: 0.0,
-            stream_time: 0.0,
-            clock: (Instant::now(), 0.0),
-            raw: None,
-            faces: Vec::new(),
             params: RetouchParams::preset_natural(),
             restore_preview: RestorePreview::WhenPaused,
+            gen: 0,
+            playhead: 0,
             playing: false,
             stream: None,
-            next_frame_at: Instant::now(),
+            stream_pos: 0,
+            tracked: None,
+            inflight: HashSet::new(),
         }
     }
 
@@ -180,99 +283,52 @@ impl Worker {
 
     fn run(mut self) {
         loop {
-            // Wait for work: block when idle, wait until the next frame is due when playing.
-            let first = if self.playing {
-                let wait = self.next_frame_at.saturating_duration_since(Instant::now());
-                match self.rx.recv_timeout(wait) {
-                    Ok(c) => Some(c),
-                    Err(RecvTimeoutError::Timeout) => None,
-                    Err(RecvTimeoutError::Disconnected) => return,
-                }
-            } else {
+            // Idle: wait for a command. Busy: just pick up whatever arrived.
+            if self.next_index().is_none() {
                 match self.rx.recv() {
-                    Ok(c) => Some(c),
+                    Ok(c) => self.apply(c),
                     Err(_) => return,
                 }
-            };
-
-            let mut todo = Todo::default();
-            if let Some(c) = first {
-                self.apply(c, &mut todo);
-                while let Ok(c) = self.rx.try_recv() {
-                    self.apply(c, &mut todo);
+            }
+            loop {
+                match self.rx.try_recv() {
+                    Ok(c) => self.apply(c),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => return,
                 }
             }
-
-            if self.playing {
-                if Instant::now() >= self.next_frame_at {
-                    self.play_one();
-                }
-                continue;
-            }
-
-            if todo.decode_at.is_some() || todo.process {
-                self.busy.store(true, Ordering::Relaxed);
-                self.ctx.request_repaint();
-                if let Some(t) = todo.decode_at {
-                    self.decode_still(t);
-                }
-                self.process_and_emit();
-                self.busy.store(false, Ordering::Relaxed);
-                self.ctx.request_repaint();
+            if let Some(i) = self.next_index() {
+                self.render(i);
             }
         }
     }
 
-    fn apply(&mut self, cmd: Cmd, todo: &mut Todo) {
+    /// Throw away everything rendered (the picture changed).
+    fn invalidate(&mut self) {
+        self.gen += 1;
+        self.inflight.clear();
+        let mut c = self.cache.lock().unwrap();
+        c.gen = self.gen;
+        c.clear();
+    }
+
+    fn apply(&mut self, cmd: Cmd) {
         match cmd {
             Cmd::Open(path) => {
-                self.busy.store(true, Ordering::Relaxed);
-                self.ctx.request_repaint();
-                self.playing = false;
                 self.stream = None;
-                self.raw = None;
+                self.tracked = None;
+                self.playhead = 0;
+                self.playing = false;
                 match probe_video(&path) {
                     Ok(info) => {
                         self.size = info.fit(self.preview_edge());
+                        self.cache.lock().unwrap().total = info.total_frames.min(u32::MAX as u64) as u32;
                         self.info = Some(info.clone());
-                        self.time = 0.0;
-                        self.reset_trackers();
-                        todo.decode_at = Some(0.0);
+                        self.invalidate();
                         self.emit(Event::Opened(Ok(info)));
                     }
-                    Err(e) => {
-                        self.emit(Event::Opened(Err(format!("{e:#}"))));
-                    }
+                    Err(e) => self.emit(Event::Opened(Err(format!("{e:#}")))),
                 }
-                self.busy.store(false, Ordering::Relaxed);
-            }
-            Cmd::Seek(t) => {
-                let Some(info) = &self.info else { return };
-                self.time = t.clamp(0.0, info.duration.max(0.0));
-                self.playing = false;
-                self.stream = None;
-                self.reset_trackers();
-                todo.decode_at = Some(self.time);
-            }
-            Cmd::Play => {
-                if self.info.is_some() && !self.playing {
-                    self.playing = true;
-                    self.stream = None;
-                    self.next_frame_at = Instant::now();
-                }
-            }
-            Cmd::Pause => {
-                if self.playing {
-                    self.playing = false;
-                    self.stream = None;
-                    // Re-render the paused frame (AI restore may only run when paused).
-                    todo.process = true;
-                }
-            }
-            Cmd::Params(p, rp) => {
-                self.params = p;
-                self.restore_preview = rp;
-                todo.process = true;
             }
             Cmd::Rotate(q) => {
                 let Some(info) = &self.info else { return };
@@ -280,21 +336,25 @@ impl Worker {
                 self.size = info.fit(self.preview_edge());
                 self.info = Some(info.clone());
                 self.stream = None;
-                self.reset_trackers();
-                todo.decode_at = Some(self.time);
+                self.tracked = None;
+                self.invalidate();
                 self.emit(Event::Rotated(info));
             }
-            Cmd::LoadModels(cfg) => {
-                self.busy.store(true, Ordering::Relaxed);
-                self.ctx.request_repaint();
-                self.load_models(cfg);
-                self.busy.store(false, Ordering::Relaxed);
-                if self.info.is_some() {
-                    self.stream = None;
-                    if !self.playing {
-                        todo.decode_at = Some(self.time);
-                    }
+            Cmd::Params(p, rp) => {
+                if p != self.params || rp != self.restore_preview {
+                    self.params = p;
+                    self.restore_preview = rp;
+                    self.invalidate();
                 }
+            }
+            Cmd::LoadModels(cfg) => {
+                self.load_models(cfg);
+                self.tracked = None;
+                self.invalidate();
+            }
+            Cmd::Playhead { frame, playing } => {
+                self.playhead = frame;
+                self.playing = playing;
             }
         }
     }
@@ -324,6 +384,46 @@ impl Worker {
         self.emit(Event::Models(loaded));
     }
 
+    /// The next frame worth rendering, or `None` when there is nothing to do.
+    fn next_index(&mut self) -> Option<u32> {
+        let info = self.info.as_ref()?;
+        let fps = info.fps.max(1.0);
+        let mut c = self.cache.lock().unwrap();
+        let total = c.total;
+        if total == 0 {
+            return None;
+        }
+        let ph = self.playhead.min(total - 1);
+        self.inflight.retain(|i| !c.has(*i));
+        let done = |c: &Cache, i: u32| c.has(i) || self.inflight.contains(&i);
+
+        if c.bytes > CACHE_BUDGET {
+            // Make room by dropping what lies behind the playhead, oldest first.
+            let mut behind: Vec<u32> = c.frames.keys().copied().filter(|&i| i < ph).collect();
+            behind.sort_unstable();
+            for i in behind {
+                if c.bytes <= CACHE_BUDGET * 9 / 10 {
+                    break;
+                }
+                c.remove(i);
+            }
+            if c.bytes > CACHE_BUDGET {
+                return None; // full ahead of the playhead: wait until it moves
+            }
+        }
+
+        let first_missing = |c: &Cache, from: u32| (from..total).find(|&i| !done(c, i));
+        let mut i = first_missing(&c, ph)?;
+        // Playing and the renderer would have to jump: land a little ahead of the playhead,
+        // since frames it reaches before we can render them are of no use.
+        let sequential = self.stream.is_some() && self.stream_pos == i;
+        if self.playing && !sequential {
+            let lead = (CATCH_UP_LEAD_SECS * fps).ceil() as u32;
+            i = first_missing(&c, (ph + lead).min(total - 1)).or(Some(i))?;
+        }
+        Some(i)
+    }
+
     fn reset_trackers(&mut self) {
         if let Some(d) = self.detector.as_mut() {
             d.reset();
@@ -333,95 +433,48 @@ impl Worker {
         }
     }
 
-    fn detect(&mut self, frame: &[u8]) {
-        let (w, h) = self.size;
-        let live = self.playing;
-        self.faces = match self.detector.as_mut() {
-            Some(d) => {
-                d.live = live;
-                d.detect(frame, w, h).faces
-            }
-            None => Vec::new(),
-        };
-    }
-
-    fn decode_still(&mut self, t: f64) {
+    fn render(&mut self, i: u32) {
         let Some(info) = self.info.clone() else { return };
-        match decode_frame_at(&info, t, self.size) {
-            Ok(frame) => {
-                self.detect(&frame);
-                self.raw = Some(frame);
-            }
-            Err(e) => self.emit(Event::Error(format!("{e:#}"))),
-        }
-    }
-
-    fn play_one(&mut self) {
-        let Some(info) = self.info.clone() else {
-            self.playing = false;
-            return;
-        };
-        let frame_dur = 1.0 / info.fps.max(1.0);
-        if self.stream.is_none() {
-            match FrameStream::open(&info, self.time, self.size) {
+        let fps = info.fps.max(1.0);
+        if self.stream.is_none() || self.stream_pos != i {
+            match FrameStream::open(&info, i as f64 / fps, self.size) {
                 Ok(s) => {
                     self.stream = Some(s);
-                    self.stream_time = self.time;
-                    self.clock = (Instant::now(), self.time);
+                    self.stream_pos = i;
                 }
                 Err(e) => {
-                    self.playing = false;
-                    self.emit(Event::Error(format!("Playback error: {e:#}")));
-                    self.emit(Event::Ended);
+                    self.emit(Event::Error(format!("Decode error: {e:#}")));
+                    self.cache.lock().unwrap().total = i; // stop trying
                     return;
                 }
             }
         }
-        // Play in real time: when processing a frame takes longer than the frame lasts,
-        // drop the frames that are already late instead of slowing the video down.
-        let due = self.clock.1 + self.clock.0.elapsed().as_secs_f64();
-        let mut buf = vec![0u8; (self.size.0 * self.size.1 * 4) as usize];
-        let mut got;
-        let mut frame_t;
-        let mut skipped = 0;
-        loop {
-            frame_t = self.stream_time;
-            got = self.stream.as_mut().map(|s| s.next_frame(&mut buf));
-            self.stream_time += frame_dur;
-            let late = frame_t + frame_dur <= due;
-            if matches!(got, Some(Ok(true))) && late && skipped < 120 {
-                skipped += 1;
-                continue;
-            }
-            break;
-        }
-        match got {
-            Some(Ok(true)) => {
-                self.time = frame_t.min(info.duration);
-                self.detect(&buf);
-                self.raw = Some(buf);
-                self.process_and_emit();
-                // The next frame is due when its timestamp comes up on the clock.
-                let ahead = (self.stream_time - self.clock.1).max(0.0);
-                self.next_frame_at = self.clock.0 + Duration::from_secs_f64(ahead);
-            }
-            Some(Err(e)) => {
-                self.playing = false;
-                self.stream = None;
-                self.emit(Event::Error(format!("Decode error: {e:#}")));
-                self.emit(Event::Ended);
-            }
-            _ => {
-                self.playing = false;
-                self.stream = None;
-                self.emit(Event::Ended);
-            }
-        }
-    }
-
-    fn process_and_emit(&mut self) {
-        let Some(raw) = self.raw.as_ref() else { return };
         let (w, h) = self.size;
+        let mut raw = vec![0u8; (w * h * 4) as usize];
+        let got = self.stream.as_mut().map(|s| s.next_frame(&mut raw));
+        if !matches!(got, Some(Ok(true))) {
+            // The video has fewer frames than its duration suggests.
+            self.stream = None;
+            let mut c = self.cache.lock().unwrap();
+            c.total = i.max(1).min(c.total);
+            drop(c);
+            self.ctx.request_repaint();
+            return;
+        }
+        self.stream_pos = i + 1;
+
+        if self.tracked.map(|t| t + 1) != Some(i) {
+            self.reset_trackers();
+        }
+        self.tracked = Some(i);
+        let faces: Vec<FaceResult> = match self.detector.as_mut() {
+            Some(d) => {
+                d.live = self.playing;
+                d.detect(&raw, w, h).faces
+            }
+            None => Vec::new(),
+        };
+
         let restore_now = self.params.face_restore > 0.5
             && match self.restore_preview {
                 RestorePreview::Always => true,
@@ -430,10 +483,10 @@ impl Worker {
             };
         let mut input = raw.clone();
         if let (Some(r), true) = (self.restorer.as_mut(), restore_now) {
-            let _ = r.apply(&mut input, w, h, &self.faces, self.params.face_restore / 100.0);
+            let _ = r.apply(&mut input, w, h, &faces, self.params.face_restore / 100.0);
         }
         let after = match self.gpu.as_mut() {
-            Some(gpu) => match gpu.process_frame(&input, w, h, &self.params, &self.faces) {
+            Some(gpu) => match gpu.process_frame(&input, w, h, &self.params, &faces) {
                 Ok(out) => out,
                 Err(e) => {
                     let _ = self.tx.send(Event::Error(format!("GPU process error: {e:#}")));
@@ -442,8 +495,7 @@ impl Worker {
             },
             None => input,
         };
-        let faces = self
-            .faces
+        let overlay = faces
             .iter()
             .map(|f| FaceOverlay {
                 confidence: f.landmarks.confidence,
@@ -451,12 +503,33 @@ impl Worker {
                 landmarks: f.landmarks,
             })
             .collect();
-        self.emit(Event::Frame(Frame {
-            time: self.time,
+        self.inflight.insert(i);
+        let _ = self.enc_tx.send(EncodeJob {
+            gen: self.gen,
+            idx: i,
             size: [w as usize, h as usize],
-            before: raw.clone(),
+            before: raw,
             after,
-            faces,
-        }));
+            faces: overlay,
+        });
     }
+}
+
+/// RGBA -> JPEG (alpha dropped).
+pub fn encode_jpeg(rgba: &[u8], w: u32, h: u32, quality: u8) -> Vec<u8> {
+    let rgb: Vec<u8> = rgba.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect();
+    let mut out = Vec::with_capacity(rgb.len() / 10);
+    let _ = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality).encode(
+        &rgb,
+        w,
+        h,
+        image::ExtendedColorType::Rgb8,
+    );
+    out
+}
+
+/// JPEG -> RGBA.
+pub fn decode_jpeg(data: &[u8]) -> Option<Vec<u8>> {
+    let img = image::load_from_memory_with_format(data, image::ImageFormat::Jpeg).ok()?;
+    Some(img.to_rgba8().into_raw())
 }
