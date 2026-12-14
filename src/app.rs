@@ -256,6 +256,7 @@ impl RetouchApp {
 
                     // ---- Advanced ----
                     section_card(ui, "PERFORMANCE", |ui| {
+                        ui.spacing_mut().slider_width = 200.0;
                         egui::Grid::new("perf_grid").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
                             ui.label(egui::RichText::new("AI device").size(12.5).color(TEXT_PRIMARY));
                             ui.horizontal(|ui| {
@@ -322,15 +323,7 @@ impl RetouchApp {
                         for m in MODELS.iter() {
                             let installed = models::is_installed(m.id);
                             ui.horizontal(|ui| {
-                                ui.vertical(|ui| {
-                                    ui.label(egui::RichText::new(m.name).size(12.5).strong().color(TEXT_PRIMARY));
-                                    ui.label(egui::RichText::new(format!(
-                                        "{}  ·  {:.1} MB  ·  {}",
-                                        m.purpose,
-                                        m.size as f64 / 1_048_576.0,
-                                        m.license
-                                    )).size(11.0).color(TEXT_MUTED));
-                                });
+                                ui.label(egui::RichText::new(m.name).size(12.5).strong().color(TEXT_PRIMARY));
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     if installed {
                                         ui.label(egui::RichText::new("Installed").size(11.5).color(ACCENT));
@@ -345,6 +338,16 @@ impl RetouchApp {
                                     }
                                 });
                             });
+                            let size = if m.url.is_empty() {
+                                "Bundled".to_string()
+                            } else {
+                                format!("{:.1} MB", m.size as f64 / 1_048_576.0)
+                            };
+                            ui.add(egui::Label::new(
+                                egui::RichText::new(format!("{}  ·  {}  ·  {}", m.purpose, size, m.license))
+                                    .size(11.0)
+                                    .color(TEXT_MUTED),
+                            ).wrap());
                             ui.add_space(6.0);
                         }
                         if let Some(e) = &dl.3 {
@@ -1691,6 +1694,7 @@ fn section_card(ui: &mut egui::Ui, title: &str, add_contents: impl FnOnce(&mut e
         .corner_radius(10.0)
         .inner_margin(egui::Margin::same(12))
         .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
             ui.label(
                 egui::RichText::new(title)
                     .strong()
@@ -1914,9 +1918,12 @@ fn configure_studio_theme(ctx: &egui::Context) {
     style.visuals = egui::Visuals::dark();
     style.visuals.panel_fill = BG_PANEL;
     style.visuals.window_fill = BG_CARD;
-    style.visuals.widgets.inactive.bg_fill = BG_CARD;
+    style.visuals.widgets.inactive.bg_fill = BORDER_SUBTLE; // slider rails, checkbox boxes
+    style.visuals.widgets.inactive.weak_bg_fill = BG_CARD; // buttons
+    style.visuals.slider_trailing_fill = true;
     style.visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(44, 47, 56);
     style.visuals.selection.bg_fill = ACCENT;
-    style.visuals.selection.stroke = egui::Stroke::new(1.0_f32, ACCENT);
+    // Text on a selected (accent-filled) widget must stay readable.
+    style.visuals.selection.stroke = egui::Stroke::new(1.0_f32, BG_DEEP);
     ctx.set_style(style);
 }
