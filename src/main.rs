@@ -1,7 +1,10 @@
 mod app;
 mod face_detect;
 mod gpu_retouch;
+mod models;
+mod restore;
 mod retouch;
+mod settings;
 mod video;
 
 use app::RetouchApp;

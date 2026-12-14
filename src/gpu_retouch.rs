@@ -126,6 +126,7 @@ impl AutoStats {
 const _: () = assert!(std::mem::size_of::<ShaderParams>() == 128 + 144 * MAX_FACES);
 
 pub struct RetouchGpu {
+    pub adapter_info: wgpu::AdapterInfo,
     device: wgpu::Device,
     queue: wgpu::Queue,
     pipeline: wgpu::ComputePipeline,
@@ -268,6 +269,7 @@ impl RetouchGpu {
         });
 
         Ok(Self {
+            adapter_info: adapter.get_info(),
             device,
             queue,
             pipeline,
@@ -545,7 +547,7 @@ mod tests {
 
     #[test]
     fn gpu_retouch_and_onnx_models_load() {
-        let mut detector = FaceDetectorOnnx::new().expect("ONNX models should load");
+        let mut detector = FaceDetectorOnnx::new(&crate::settings::AiConfig::lite()).expect("ONNX models should load");
         let mut gpu = RetouchGpu::new().expect("GPU init should succeed");
         let w = 64u32;
         let h = 64u32;
@@ -569,7 +571,7 @@ mod tests {
         }
         let img = image::open(&clip1).expect("open clip1").to_rgba8();
         let (w, h) = img.dimensions();
-        let mut detector = FaceDetectorOnnx::new().expect("ONNX load");
+        let mut detector = FaceDetectorOnnx::new(&crate::settings::AiConfig::lite()).expect("ONNX load");
         let det = detector.detect(img.as_raw(), w, h);
         println!(
             "CLIP1 {}x{} -> faces={}, conf={:.3}",
@@ -600,6 +602,7 @@ mod tests {
 #[cfg(test)]
 mod render_check {
     use super::*;
+    use super::feature_check::test_cfg;
     use crate::face_detect::FaceDetectorOnnx;
 
     /// Renders the sample frame with a few settings into $RENDER_OUT for visual inspection.
@@ -610,7 +613,7 @@ mod render_check {
         if !p.exists() { return; }
         let img = image::open(p).unwrap().to_rgba8();
         let (w, h) = img.dimensions();
-        let mut det = FaceDetectorOnnx::new().unwrap();
+        let mut det = FaceDetectorOnnx::new(&test_cfg()).unwrap();
         let d = det.detect(img.as_raw(), w, h);
         let f0 = &d.faces[0];
         image::save_buffer(format!("{out_dir}/mask.png"), &f0.mask_rgba, MASK_SIZE, MASK_SIZE, image::ColorType::Rgba8).unwrap();
@@ -631,8 +634,23 @@ mod render_check {
 
 #[cfg(test)]
 mod feature_check {
-    //! Manual QA harness: `TEST_VIDEO=<clip> RENDER_OUT=<dir> cargo test --release feature_check -- --nocapture`
+    //! Manual QA harness: `TEST_VIDEO=<clip> RENDER_OUT=<dir> [TEST_TIER=lite|balanced|quality] cargo test --release feature_check -- --nocapture`
     use super::*;
+
+    pub(super) fn test_cfg() -> crate::settings::AiConfig {
+        use crate::settings::*;
+        let mut s = Settings::default();
+        s.tier = match std::env::var("TEST_TIER").as_deref() {
+            Ok("balanced") => QualityTier::Balanced,
+            Ok("quality") => QualityTier::Quality,
+            _ => QualityTier::Lite,
+        };
+        if std::env::var("TEST_CPU").is_ok() {
+            s.device = Device::Cpu;
+        }
+        let hw = Hardware { cpu_cores: 8, ram_gb: 16.0, gpu_name: "test".into(), gpu_discrete: true };
+        AiConfig::resolve(&s, &hw)
+    }
     use crate::face_detect::FaceDetectorOnnx;
     use crate::video::{decode_frame_at, probe_video, FrameStream, VideoEncoder};
 
@@ -674,7 +692,7 @@ mod feature_check {
         let frame = decode_frame_at(&info, ts).unwrap();
         image::save_buffer(format!("{out}/orig.png"), &frame, w, h, image::ColorType::Rgba8).unwrap();
 
-        let mut det = FaceDetectorOnnx::new().unwrap();
+        let mut det = FaceDetectorOnnx::new(&test_cfg()).unwrap();
         let d = det.detect(&frame, w, h);
         println!("FACES {}", d.faces.len());
         for f in &d.faces {
@@ -712,6 +730,20 @@ mod feature_check {
             image::save_buffer(format!("{out}/f_{name}_{}.png", v as i32), &o, w, h, image::ColorType::Rgba8).unwrap();
         }
 
+        image::save_buffer(format!("{out}/mask.png"), &d.faces[0].mask_rgba, MASK_SIZE, MASK_SIZE, image::ColorType::Rgba8).unwrap();
+        let cfg = test_cfg();
+        println!("CFG tier={:?} gpu={} det={:?} parser={} restore={} gpu_active={}", cfg.tier, cfg.use_gpu, cfg.detector, cfg.parser, cfg.restore, det.gpu_active);
+        if cfg.restore {
+            let mut r = crate::restore::FaceRestorer::new(cfg.use_gpu, cfg.threads).unwrap();
+            for st in [50, 100] {
+                let mut f = frame.clone();
+                let t0 = std::time::Instant::now();
+                r.apply(&mut f, w, h, &d.faces, st as f32 / 100.0).unwrap();
+                println!("RESTORE {st}: {:.1} ms", t0.elapsed().as_secs_f64() * 1e3);
+                image::save_buffer(format!("{out}/f_face_restore_{st}.png"), &f, w, h, image::ColorType::Rgba8).unwrap();
+            }
+        }
+
         // Speed: streamed decode + detect + GPU, like playback/export.
         let mut stream = FrameStream::open(&info, 0.0).unwrap();
         let mut buf = vec![0u8; (w * h * 4) as usize];
@@ -737,7 +769,7 @@ mod feature_check {
 
         // Whole-clip tracking sweep: lost frames & landmark jitter on a still-ish face.
         if std::env::var("TEST_SWEEP").is_ok() {
-            let mut det = FaceDetectorOnnx::new().unwrap();
+            let mut det = FaceDetectorOnnx::new(&test_cfg()).unwrap();
             let mut stream = FrameStream::open(&info, 0.0).unwrap();
             let (mut n, mut lost) = (0, 0);
             let mut jitter = Vec::new();
@@ -763,7 +795,7 @@ mod feature_check {
             let t0 = std::time::Instant::now();
             let out_path = std::path::PathBuf::from(format!("{out}/export.mp4"));
             let mut gpu = RetouchGpu::new().unwrap();
-            let mut det = FaceDetectorOnnx::new().unwrap();
+            let mut det = FaceDetectorOnnx::new(&test_cfg()).unwrap();
             let mut stream = FrameStream::open(&info, 0.0).unwrap();
             let mut enc = VideoEncoder::open(&info, &out_path).unwrap();
             let mut count = 0;

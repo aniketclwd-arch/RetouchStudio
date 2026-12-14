@@ -38,6 +38,8 @@ pub struct RetouchParams {
     pub warmth: f32,       // -100..100
     pub clarity: f32,      // 0..100
     pub denoise: f32,      // 0..100
+    /// AI face restore strength (0..100); runs on the CPU/ONNX side, not in the shader.
+    pub face_restore: f32,
 }
 
 impl Default for RetouchParams {
@@ -66,6 +68,7 @@ impl Default for RetouchParams {
             warmth: 0.0,
             clarity: 0.0,
             denoise: 0.0,
+            face_restore: 0.0,
         }
     }
 }

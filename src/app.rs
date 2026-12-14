@@ -1,4 +1,7 @@
 use crate::face_detect::{DetectionResult, FaceDetectorOnnx};
+use crate::models::{self, ModelId, SharedDownload, MODELS};
+use crate::restore::FaceRestorer;
+use crate::settings::{AiConfig, Device, Hardware, QualityTier, RestorePreview, Settings};
 use crate::gpu_retouch::RetouchGpu;
 use crate::retouch::{RetouchParams, RetouchTab};
 use crate::video::{decode_frame_at, probe_video, FrameStream, VideoEncoder, VideoInfo};
@@ -12,6 +15,7 @@ const ACCENT: egui::Color32 = egui::Color32::from_rgb(0, 224, 210);
 const BG_DEEP: egui::Color32 = egui::Color32::from_rgb(16, 17, 20);
 const BG_PANEL: egui::Color32 = egui::Color32::from_rgb(23, 24, 29);
 const BG_CARD: egui::Color32 = egui::Color32::from_rgb(31, 33, 40);
+const BG_CARD_HOVER: egui::Color32 = egui::Color32::from_rgb(42, 45, 55);
 const BORDER_SUBTLE: egui::Color32 = egui::Color32::from_rgb(46, 49, 58);
 const TEXT_PRIMARY: egui::Color32 = egui::Color32::from_rgb(240, 242, 246);
 const TEXT_MUTED: egui::Color32 = egui::Color32::from_rgb(142, 148, 164);
@@ -48,6 +52,15 @@ pub struct RetouchApp {
     raw_frame: Option<Vec<u8>>,
     processed_frame: Option<Vec<u8>>,
     face_detector: Option<FaceDetectorOnnx>,
+    restorer: Option<FaceRestorer>,
+    settings: Settings,
+    settings_draft: Settings,
+    show_settings: bool,
+    hardware: Hardware,
+    ai_cfg: AiConfig,
+    downloads: SharedDownload,
+    seen_downloads: u32,
+    last_playing: bool,
     current_det: DetectionResult,
 
     preview_tex: Option<egui::TextureHandle>,
@@ -76,18 +89,13 @@ impl RetouchApp {
     pub fn new(cc: &eframe::CreationContext<'_>, initial_video: Option<PathBuf>) -> Self {
         configure_studio_theme(&cc.egui_ctx);
 
-        let (gpu, mut gpu_error) = match RetouchGpu::new() {
+        let (gpu, gpu_error) = match RetouchGpu::new() {
             Ok(g) => (Some(g), None),
             Err(e) => (None, Some(format!("GPU init failed: {e}"))),
         };
-        let face_detector = match FaceDetectorOnnx::new() {
-            Ok(d) => Some(d),
-            Err(e) => {
-                gpu_error = Some(format!("ONNX face model load failed: {e}"));
-                None
-            }
-        };
-
+        let hardware = Hardware::detect(gpu.as_ref().map(|g| &g.adapter_info));
+        let settings = Settings::load();
+        let ai_cfg = AiConfig::resolve(&settings, &hardware);
         let mut app = Self {
             gpu,
             gpu_error,
@@ -97,7 +105,16 @@ impl RetouchApp {
             last_tick: Instant::now(),
             raw_frame: None,
             processed_frame: None,
-            face_detector,
+            face_detector: None,
+            restorer: None,
+            settings_draft: settings.clone(),
+            settings,
+            show_settings: false,
+            hardware,
+            ai_cfg,
+            downloads: SharedDownload::default(),
+            seen_downloads: 0,
+            last_playing: false,
             current_det: DetectionResult::default(),
             preview_tex: None,
             before_tex: None,
@@ -117,10 +134,270 @@ impl RetouchApp {
             export_cancel: Arc::new(AtomicBool::new(false)),
             status_msg: "Ready — open or drop a video to begin".to_string(),
         };
+        app.load_ai_models();
         if let Some(path) = initial_video {
             app.open_video(path);
         }
         app
+    }
+
+    /// (Re)create the AI models for the current settings. Falls back to Lite if anything fails.
+    fn load_ai_models(&mut self) {
+        self.ai_cfg = AiConfig::resolve(&self.settings, &self.hardware);
+        self.face_detector = match FaceDetectorOnnx::new(&self.ai_cfg) {
+            Ok(d) => Some(d),
+            Err(e) => {
+                self.status_msg = format!("AI models failed to load ({e}); using Lite mode");
+                self.ai_cfg = AiConfig::lite();
+                FaceDetectorOnnx::new(&self.ai_cfg).ok()
+            }
+        };
+        self.restorer = if self.ai_cfg.restore {
+            FaceRestorer::new(self.ai_cfg.use_gpu, self.ai_cfg.threads).ok()
+        } else {
+            None
+        };
+        if self.video.is_some() {
+            let t = self.current_time;
+            self.seek_to(t);
+        }
+    }
+
+    fn ai_status_text(&self) -> String {
+        let dev = match &self.face_detector {
+            Some(d) if d.gpu_active => "GPU",
+            _ => "CPU",
+        };
+        let restore = match &self.restorer {
+            Some(r) => format!(" · Restore {}", if r.gpu { "GPU" } else { "CPU" }),
+            None => String::new(),
+        };
+        format!("AI: {} · {}{}", self.ai_cfg.tier.label(), dev, restore)
+    }
+
+    fn poll_downloads(&mut self, ctx: &egui::Context) {
+        let (active, finished, err) = {
+            let d = self.downloads.lock().unwrap();
+            (d.active.is_some(), d.finished_count, d.error.clone())
+        };
+        if active {
+            ctx.request_repaint_after(Duration::from_millis(150));
+        }
+        if finished != self.seen_downloads {
+            self.seen_downloads = finished;
+            if err.is_none() {
+                // A new model arrived: reload so Auto / the chosen tier can use it.
+                self.load_ai_models();
+                self.status_msg = format!("Model installed. {}", self.ai_status_text());
+            }
+        }
+    }
+
+    fn settings_window(&mut self, ctx: &egui::Context) {
+        if !self.show_settings {
+            return;
+        }
+        let mut open = true;
+        let mut apply = false;
+        let mut close = false;
+        let preview_cfg = AiConfig::resolve(&self.settings_draft, &self.hardware);
+        let dl = {
+            let d = self.downloads.lock().unwrap();
+            (d.active, d.done_bytes, d.total_bytes, d.error.clone())
+        };
+        egui::Window::new("Settings")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(520.0)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .frame(
+                egui::Frame::window(&ctx.style())
+                    .fill(BG_PANEL)
+                    .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
+                    .inner_margin(egui::Margin::same(16)),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(520.0);
+                egui::ScrollArea::vertical().max_height(ctx.screen_rect().height() * 0.75).show(ui, |ui| {
+                    // ---- Hardware ----
+                    section_card(ui, "THIS COMPUTER", |ui| {
+                        let hw = &self.hardware;
+                        ui.label(egui::RichText::new(format!(
+                            "{}  ·  {} CPU threads  ·  {:.1} GB RAM",
+                            if hw.gpu_name.is_empty() { "Unknown GPU" } else { &hw.gpu_name },
+                            hw.cpu_cores,
+                            hw.ram_gb
+                        )).size(12.0).color(TEXT_PRIMARY));
+                        ui.label(egui::RichText::new(format!(
+                            "{} GPU  ·  Recommended tier: {}",
+                            if hw.gpu_discrete { "Dedicated" } else { "Integrated / basic" },
+                            hw.recommended_tier().label()
+                        )).size(11.5).color(TEXT_MUTED));
+                    });
+                    ui.add_space(10.0);
+
+                    // ---- Quality tier ----
+                    section_card(ui, "AI QUALITY", |ui| {
+                        for tier in [QualityTier::Auto, QualityTier::Lite, QualityTier::Balanced, QualityTier::Quality] {
+                            let selected = self.settings_draft.tier == tier;
+                            let title = if tier == QualityTier::Auto {
+                                format!("Auto (uses {})", self.hardware.recommended_tier().label())
+                            } else {
+                                tier.label().to_string()
+                            };
+                            if preset_card(ui, &title, tier.description(), selected) {
+                                self.settings_draft.tier = tier;
+                            }
+                            ui.add_space(4.0);
+                        }
+                    });
+                    ui.add_space(10.0);
+
+                    // ---- Advanced ----
+                    section_card(ui, "PERFORMANCE", |ui| {
+                        egui::Grid::new("perf_grid").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
+                            ui.label(egui::RichText::new("AI device").size(12.5).color(TEXT_PRIMARY));
+                            ui.horizontal(|ui| {
+                                for d in [Device::Auto, Device::Gpu, Device::Cpu] {
+                                    ui.selectable_value(&mut self.settings_draft.device, d, d.label());
+                                }
+                            });
+                            ui.end_row();
+
+                            ui.label(egui::RichText::new("CPU threads").size(12.5).color(TEXT_PRIMARY))
+                                .on_hover_text("Threads used by the AI models when running on the CPU. 0 = automatic");
+                            ui.add(egui::Slider::new(&mut self.settings_draft.cpu_threads, 0..=16)
+                                .custom_formatter(|v, _| if v < 0.5 { "Auto".into() } else { format!("{v:.0}") }));
+                            ui.end_row();
+
+                            ui.label(egui::RichText::new("Face parsing every").size(12.5).color(TEXT_PRIMARY))
+                                .on_hover_text("How often the AI skin mask is refreshed. Higher = faster, slightly less precise on fast motion. 0 = automatic");
+                            ui.add(egui::Slider::new(&mut self.settings_draft.parse_interval, 0..=8)
+                                .custom_formatter(|v, _| if v < 0.5 { "Auto".into() } else if v < 1.5 { "frame".into() } else { format!("{v:.0} frames") }));
+                            ui.end_row();
+
+                            ui.label(egui::RichText::new("Max faces").size(12.5).color(TEXT_PRIMARY))
+                                .on_hover_text("How many faces are retouched at once");
+                            ui.add(egui::Slider::new(&mut self.settings_draft.max_faces, 1..=crate::face_detect::MAX_FACES));
+                            ui.end_row();
+
+                            ui.label(egui::RichText::new("Face restore preview").size(12.5).color(TEXT_PRIMARY))
+                                .on_hover_text("AI face restore is heavy. Choose when it runs in the preview; export always uses it");
+                            ui.horizontal(|ui| {
+                                for r in [RestorePreview::Off, RestorePreview::WhenPaused, RestorePreview::Always] {
+                                    ui.selectable_value(&mut self.settings_draft.restore_preview, r, r.label());
+                                }
+                            });
+                            ui.end_row();
+                        });
+                    });
+                    ui.add_space(10.0);
+
+                    // ---- Effective configuration ----
+                    section_card(ui, "WHAT WILL RUN", |ui| {
+                        let det = match preview_cfg.detector {
+                            crate::settings::DetectorKind::Scrfd => "SCRFD 2.5G",
+                            crate::settings::DetectorKind::UltraFace => "UltraFace RFB-320",
+                        };
+                        let lines = [
+                            format!("Tier: {}  ·  Device: {}", preview_cfg.tier.label(), if preview_cfg.use_gpu { "GPU" } else { "CPU" }),
+                            format!("Face detector: {det}  ·  Landmarks: 106-point"),
+                            format!("Skin mask: {}", if preview_cfg.parser {
+                                format!("AI face parsing (BiSeNet), every {} frame(s)", preview_cfg.parse_interval)
+                            } else { "Landmark geometry".to_string() }),
+                            format!("AI face restore: {}", if preview_cfg.restore { "Available (GPEN)" } else { "Off" }),
+                        ];
+                        for l in lines {
+                            ui.label(egui::RichText::new(l).size(12.0).color(TEXT_PRIMARY));
+                        }
+                        for n in &preview_cfg.notes {
+                            ui.label(egui::RichText::new(format!("• {n}")).size(11.5).color(egui::Color32::from_rgb(240, 180, 60)));
+                        }
+                    });
+                    ui.add_space(10.0);
+
+                    // ---- Models ----
+                    section_card(ui, "AI MODELS", |ui| {
+                        for m in MODELS.iter() {
+                            let installed = models::is_installed(m.id);
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.label(egui::RichText::new(m.name).size(12.5).strong().color(TEXT_PRIMARY));
+                                    ui.label(egui::RichText::new(format!(
+                                        "{}  ·  {:.1} MB  ·  {}",
+                                        m.purpose,
+                                        m.size as f64 / 1_048_576.0,
+                                        m.license
+                                    )).size(11.0).color(TEXT_MUTED));
+                                });
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if installed {
+                                        ui.label(egui::RichText::new("Installed").size(11.5).color(ACCENT));
+                                    } else if dl.0 == Some(m.id) {
+                                        let frac = if dl.2 > 0 { dl.1 as f32 / dl.2 as f32 } else { 0.0 };
+                                        ui.add(egui::ProgressBar::new(frac).desired_width(120.0).show_percentage());
+                                    } else if ui
+                                        .add_enabled(dl.0.is_none(), egui::Button::new("Download"))
+                                        .clicked()
+                                    {
+                                        models::start_download(m.id, self.downloads.clone());
+                                    }
+                                });
+                            });
+                            ui.add_space(6.0);
+                        }
+                        if let Some(e) = &dl.3 {
+                            ui.label(egui::RichText::new(format!("Download failed: {e}")).size(11.5)
+                                .color(egui::Color32::from_rgb(240, 110, 90)));
+                        }
+                        ui.horizontal(|ui| {
+                            let missing: Vec<ModelId> = MODELS.iter().filter(|m| !models::is_installed(m.id)).map(|m| m.id).collect();
+                            if !missing.is_empty()
+                                && ui.add_enabled(dl.0.is_none(), egui::Button::new("Download all missing")).clicked()
+                            {
+                                models::start_download_many(missing, self.downloads.clone());
+                            }
+                            if ui.button("Open models folder").clicked() {
+                                let dir = models::models_dir();
+                                let _ = std::fs::create_dir_all(&dir);
+                                let _ = std::process::Command::new("explorer").arg(dir).spawn();
+                            }
+                        });
+                    });
+                });
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    let dirty = self.settings_draft != self.settings;
+                    let apply_btn = egui::Button::new(
+                        egui::RichText::new("Apply").strong().color(if dirty { egui::Color32::BLACK } else { TEXT_MUTED }),
+                    )
+                    .fill(if dirty { ACCENT } else { BG_CARD })
+                    .corner_radius(6.0);
+                    if ui.add_enabled(dirty, apply_btn).clicked() {
+                        apply = true;
+                    }
+                    if ui.button("Reset to defaults").clicked() {
+                        self.settings_draft = Settings::default();
+                    }
+                    if ui.button("Close").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if apply {
+            self.settings = self.settings_draft.clone();
+            let saved = self.settings.save();
+            self.load_ai_models();
+            self.needs_reprocess = true;
+            self.status_msg = match saved {
+                Ok(()) => format!("Settings saved. {}", self.ai_status_text()),
+                Err(e) => format!("Settings applied but could not be saved: {e}"),
+            };
+        }
+        if close || !open {
+            self.show_settings = false;
+        }
     }
 
     fn reset_trackers(&mut self) {
@@ -245,6 +522,24 @@ impl RetouchApp {
         let before_img = egui::ColorImage::from_rgba_unmultiplied(size, raw);
         self.before_tex = Some(ctx.load_texture("before_frame", before_img, Default::default()));
 
+        // AI face restore on a copy of the frame (expensive: honour the preview setting).
+        let restore_now = self.params.face_restore > 0.5
+            && match self.settings.restore_preview {
+                RestorePreview::Always => true,
+                RestorePreview::WhenPaused => !self.playing,
+                RestorePreview::Off => false,
+            };
+        let restored;
+        let raw: &Vec<u8> = match (&mut self.restorer, restore_now) {
+            (Some(r), true) => {
+                let mut copy = raw.clone();
+                let _ = r.apply(&mut copy, info.width, info.height, &self.current_det.faces, self.params.face_restore / 100.0);
+                restored = copy;
+                &restored
+            }
+            _ => raw,
+        };
+
         let processed = if let Some(gpu) = self.gpu.as_mut() {
             match gpu.process_frame(
                 raw,
@@ -273,6 +568,7 @@ impl RetouchApp {
             return;
         };
         let params = self.params.clone();
+        let ai_cfg = self.ai_cfg.clone();
         let status = Arc::clone(&self.export_status);
         let cancel = Arc::clone(&self.export_cancel);
         cancel.store(false, Ordering::SeqCst);
@@ -289,7 +585,12 @@ impl RetouchApp {
         std::thread::spawn(move || {
             let result = (|| -> anyhow::Result<()> {
                 let mut gpu = RetouchGpu::new()?;
-                let mut detector = FaceDetectorOnnx::new()?;
+                let mut detector = FaceDetectorOnnx::new(&ai_cfg)?;
+                let mut restorer = if ai_cfg.restore && params.face_restore > 0.5 {
+                    Some(FaceRestorer::new(ai_cfg.use_gpu, ai_cfg.threads)?)
+                } else {
+                    None
+                };
                 let mut stream = FrameStream::open(&info, 0.0)?;
                 let mut encoder = VideoEncoder::open(&info, &output_path)?;
 
@@ -302,6 +603,9 @@ impl RetouchApp {
                         anyhow::bail!("Export cancelled");
                     }
                     let det = detector.detect(&buf, info.width, info.height);
+                    if let Some(r) = restorer.as_mut() {
+                        r.apply(&mut buf, info.width, info.height, &det.faces, params.face_restore / 100.0)?;
+                    }
                     let out = gpu.process_frame(
                         &buf,
                         info.width,
@@ -423,6 +727,12 @@ impl eframe::App for RetouchApp {
         self.frame_count += 1;
 
         self.handle_input(ctx);
+        if self.last_playing && !self.playing && self.params.face_restore > 0.5 {
+            self.needs_reprocess = true; // show the restored frame once paused
+        }
+        self.last_playing = self.playing;
+        self.poll_downloads(ctx);
+        self.settings_window(ctx);
         self.step_playback();
         self.reprocess_if_needed(ctx);
 
@@ -533,7 +843,19 @@ impl eframe::App for RetouchApp {
                         .fill(if can_export { ACCENT } else { BG_CARD })
                         .corner_radius(6.0);
 
-                        if ui.add_enabled(can_export, export_btn).clicked() {
+                        let export_clicked = ui.add_enabled(can_export, export_btn).clicked();
+                        let settings_btn = egui::Button::new(
+                            egui::RichText::new("Settings").size(12.5).color(TEXT_PRIMARY),
+                        )
+                        .fill(if self.show_settings { BG_CARD_HOVER } else { BG_CARD })
+                        .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
+                        .corner_radius(6.0);
+                        if ui.add(settings_btn).on_hover_text("AI quality, device and models").clicked() {
+                            self.settings_draft = self.settings.clone();
+                            self.show_settings = !self.show_settings;
+                        }
+                        ui.label(egui::RichText::new(self.ai_status_text()).size(11.5).color(TEXT_MUTED));
+                        if export_clicked {
                             if let Some(info) = &self.video {
                                 let default_name = info
                                     .path
@@ -815,6 +1137,38 @@ impl eframe::App for RetouchApp {
                                         0.0,
                                         false,
                                     );
+                                });
+                                ui.add_space(10.0);
+                                section_card(ui, "AI FACE RESTORE", |ui| {
+                                    let available = self.restorer.is_some();
+                                    ui.add_enabled_ui(available, |ui| {
+                                        changed |= studio_slider(
+                                            ui,
+                                            "AI face restore",
+                                            &mut self.params.face_restore,
+                                            0.0..=100.0,
+                                            0.0,
+                                            false,
+                                        );
+                                    });
+                                    let note = if !available {
+                                        if models::is_installed(ModelId::FaceRestore) {
+                                            "Requires the Quality tier. Change it in Settings."
+                                        } else {
+                                            "Model not installed. Download it in Settings."
+                                        }
+                                    } else {
+                                        match self.settings.restore_preview {
+                                            RestorePreview::Off => "Preview is off; applied when exporting.",
+                                            RestorePreview::WhenPaused => "Previewed when paused; always applied on export.",
+                                            RestorePreview::Always => "Previewed live and applied on export.",
+                                        }
+                                    };
+                                    ui.label(egui::RichText::new(note).size(11.0).color(TEXT_MUTED));
+                                    if !available && ui.small_button("Open Settings").clicked() {
+                                        self.settings_draft = self.settings.clone();
+                                        self.show_settings = true;
+                                    }
                                 });
                             }
                             RetouchTab::Presets => {
@@ -1503,6 +1857,7 @@ fn slider_hint(label: &str) -> Option<&'static str> {
         "Warmth" => "Right: warmer (orange). Left: cooler (blue)",
         "Clarity" => "Adds depth and punch to midtone details",
         "Denoise" => "Removes grain and compression noise",
+        "AI face restore" => "AI (GPEN) rebuilds sharp facial detail on blurry or compressed faces",
         _ => return None,
     })
 }
