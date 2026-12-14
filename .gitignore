@@ -1,4 +1,51 @@
+# Build output
 /target
 *.pdb
-/bundle
 /dist
+/bundle
+
+# Secrets and local config
+.env
+.env.*
+*.pem
+*.key
+*.pfx
+*.p12
+*.cer
+*.crt
+*.spc
+credentials*.json
+secrets*.json
+*.local.json
+.claude/settings.local.json
+
+# Videos and images (test footage, screenshots, exports)
+*.mp4
+*.mov
+*.mkv
+*.avi
+*.webm
+*.m4v
+*.3gp
+*.png
+*.jpg
+*.jpeg
+*.gif
+*.bmp
+*.webp
+*.heic
+*.tif
+*.tiff
+
+# Downloaded / generated models other than the two that ship in assets/models
+*.onnx
+!assets/models/2d106det.onnx
+!assets/models/face_detect_rfb320.onnx
+
+# Editors and OS
+.vscode/
+.idea/
+*.swp
+Thumbs.db
+Desktop.ini
+.DS_Store
