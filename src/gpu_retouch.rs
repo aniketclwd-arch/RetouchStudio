@@ -577,9 +577,9 @@ mod tests {
 
     #[test]
     fn test_on_real_user_clip_frames() {
-        let scratch = std::path::Path::new(
-            r"C:\Users\user\.gemini\antigravity\brain\872151a9-fc42-4b2f-a7f6-b7199a3ede3c\scratch",
-        );
+        // Folder with a real frame named test_clip1.png (skipped when unset).
+        let Ok(dir) = std::env::var("RETOUCH_TEST_DIR") else { return };
+        let scratch = std::path::Path::new(&dir);
         let clip1 = scratch.join("test_clip1.png");
         if !clip1.exists() {
             return;
@@ -624,7 +624,9 @@ mod render_check {
     #[test]
     fn render_sample_variants() {
         let Ok(out_dir) = std::env::var("RENDER_OUT") else { return };
-        let p = std::path::Path::new(r"C:\Users\user\.gemini\antigravity\brain\872151a9-fc42-4b2f-a7f6-b7199a3ede3c\scratch\test_clip1.png");
+        let Ok(dir) = std::env::var("RETOUCH_TEST_DIR") else { return };
+        let p = std::path::Path::new(&dir).join("test_clip1.png");
+        let p = p.as_path();
         if !p.exists() { return; }
         let img = image::open(p).unwrap().to_rgba8();
         let (w, h) = img.dimensions();
@@ -704,7 +706,7 @@ mod feature_check {
         let info = probe_video(std::path::Path::new(&video)).unwrap();
         let (w, h) = (info.width, info.height);
         let ts: f64 = std::env::var("TEST_T").ok().and_then(|s| s.parse().ok()).unwrap_or(5.0);
-        let frame = decode_frame_at(&info, ts).unwrap();
+        let frame = decode_frame_at(&info, ts, (info.width, info.height)).unwrap();
         image::save_buffer(format!("{out}/orig.png"), &frame, w, h, image::ColorType::Rgba8).unwrap();
 
         let mut det = FaceDetectorOnnx::new(&test_cfg()).unwrap();
@@ -760,7 +762,7 @@ mod feature_check {
         }
 
         // Speed: streamed decode + detect + GPU, like playback/export.
-        let mut stream = FrameStream::open(&info, 0.0).unwrap();
+        let mut stream = FrameStream::open(&info, 0.0, (info.width, info.height)).unwrap();
         let mut buf = vec![0u8; (w * h * 4) as usize];
         let mut p = RetouchParams::preset_studio_glow();
         p.auto_enhance = 60.0; p.clarity = 30.0; p.denoise = 30.0;
@@ -785,7 +787,7 @@ mod feature_check {
         // Whole-clip tracking sweep: lost frames & landmark jitter on a still-ish face.
         if std::env::var("TEST_SWEEP").is_ok() {
             let mut det = FaceDetectorOnnx::new(&test_cfg()).unwrap();
-            let mut stream = FrameStream::open(&info, 0.0).unwrap();
+            let mut stream = FrameStream::open(&info, 0.0, (info.width, info.height)).unwrap();
             let (mut n, mut lost) = (0, 0);
             let mut jitter = Vec::new();
             let mut prev: Option<[f32; 2]> = None;
@@ -811,7 +813,7 @@ mod feature_check {
             let out_path = std::path::PathBuf::from(format!("{out}/export.mp4"));
             let mut gpu = RetouchGpu::new().unwrap();
             let mut det = FaceDetectorOnnx::new(&test_cfg()).unwrap();
-            let mut stream = FrameStream::open(&info, 0.0).unwrap();
+            let mut stream = FrameStream::open(&info, 0.0, (info.width, info.height)).unwrap();
             let mut enc = VideoEncoder::open(&info, &out_path).unwrap();
             let mut count = 0;
             while stream.next_frame(&mut buf).unwrap() {

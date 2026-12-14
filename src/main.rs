@@ -6,6 +6,9 @@ mod bundle;
 mod face_detect;
 mod gpu_retouch;
 mod models;
+#[cfg(test)]
+mod perf_check;
+mod preview;
 mod restore;
 mod retouch;
 mod settings;

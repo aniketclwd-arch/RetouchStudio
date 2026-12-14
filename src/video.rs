@@ -12,6 +12,60 @@ pub struct VideoInfo {
     pub duration: f64,
     pub total_frames: u64,
     pub has_audio: bool,
+    /// Extra clockwise rotation chosen by the user, in quarter turns (0..=3).
+    /// `width`/`height` are the size after it is applied.
+    pub rotation: u8,
+}
+
+impl VideoInfo {
+    /// The same video turned to `quarter` clockwise quarter turns (absolute, not relative).
+    pub fn with_rotation(&self, quarter: u8) -> Self {
+        let quarter = quarter % 4;
+        let mut out = self.clone();
+        if (quarter + 4 - self.rotation) % 2 == 1 {
+            std::mem::swap(&mut out.width, &mut out.height);
+        }
+        out.rotation = quarter;
+        out
+    }
+
+    /// Frame size that fits inside `max_edge` on its long side (even numbers, never upscaled).
+    pub fn fit(&self, max_edge: u32) -> (u32, u32) {
+        let long = self.width.max(self.height);
+        if long <= max_edge {
+            return (self.width, self.height);
+        }
+        let s = max_edge as f64 / long as f64;
+        let even = |v: u32| (((v as f64 * s).round() as u32) & !1).max(2);
+        (even(self.width), even(self.height))
+    }
+}
+
+/// ffmpeg video filter for the user rotation and an optional resize to `size`.
+fn video_filter(info: &VideoInfo, size: (u32, u32)) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    match info.rotation % 4 {
+        1 => parts.push("transpose=clock".into()),
+        2 => parts.push("hflip,vflip".into()),
+        3 => parts.push("transpose=cclock".into()),
+        _ => {}
+    }
+    if size != (info.width, info.height) {
+        parts.push(format!("scale={}:{}:flags=bilinear", size.0, size.1));
+    }
+    (!parts.is_empty()).then(|| parts.join(","))
+}
+
+/// Decoder command: no console, never reads the keyboard, optional filter.
+fn decoder_command(info: &VideoInfo, start_sec: f64, size: (u32, u32)) -> Command {
+    let mut cmd = ffmpeg_command();
+    cmd.args(["-nostdin", "-ss", &format!("{:.3}", start_sec.max(0.0)), "-i"])
+        .arg(&info.path);
+    if let Some(vf) = video_filter(info, size) {
+        cmd.args(["-vf", &vf]);
+    }
+    cmd.stdin(Stdio::null());
+    cmd
 }
 
 fn find_binary(name: &str) -> PathBuf {
@@ -173,7 +227,7 @@ fn parse_rate(s: &str) -> Option<f64> {
 
 pub fn probe_video(path: &Path) -> Result<VideoInfo> {
     let output = ffmpeg_command()
-        .args(["-hide_banner", "-i"])
+        .args(["-nostdin", "-hide_banner", "-i"])
         .arg(path)
         .stdin(Stdio::null())
         .output()
@@ -192,37 +246,27 @@ pub fn probe_video(path: &Path) -> Result<VideoInfo> {
         duration,
         total_frames: total_frames.max(1),
         has_audio,
+        rotation: 0,
     })
 }
 
-/// Decodes a single RGBA frame at `timestamp_sec` (for scrubbing / instant preview).
-pub fn decode_frame_at(info: &VideoInfo, timestamp_sec: f64) -> Result<Vec<u8>> {
-    let ts = format!("{:.3}", timestamp_sec.max(0.0));
-    let mut child = ffmpeg_command()
-        .args(["-ss", &ts, "-i"])
-        .arg(&info.path)
-        .args([
-            "-frames:v",
-            "1",
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "rgba",
-            "-v",
-            "error",
-            "pipe:1",
-        ])
+/// Decodes a single RGBA frame of `size` at `timestamp_sec` (for scrubbing / instant preview).
+pub fn decode_frame_at(info: &VideoInfo, timestamp_sec: f64, size: (u32, u32)) -> Result<Vec<u8>> {
+    let mut child = decoder_command(info, timestamp_sec, size)
+        .args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgba", "-v", "error", "pipe:1"])
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::null())
         .spawn()
         .context("Failed to spawn ffmpeg for single frame")?;
 
-    let frame_bytes = (info.width * info.height * 4) as usize;
-    let mut buf = vec![0u8; frame_bytes];
-    if let Some(mut stdout) = child.stdout.take() {
-        stdout.read_exact(&mut buf)?;
-    }
+    let mut buf = vec![0u8; (size.0 * size.1 * 4) as usize];
+    let read = match child.stdout.take() {
+        Some(mut stdout) => stdout.read_exact(&mut buf),
+        None => Ok(()),
+    };
+    let _ = child.kill();
     let _ = child.wait();
+    read.context("Could not decode a frame at this position")?;
     Ok(buf)
 }
 
@@ -233,20 +277,10 @@ pub struct FrameStream {
 }
 
 impl FrameStream {
-    pub fn open(info: &VideoInfo, start_sec: f64) -> Result<Self> {
-            let ts = format!("{:.3}", start_sec.max(0.0));
-        let child = ffmpeg_command()
-            .args(["-ss", &ts, "-i"])
-            .arg(&info.path)
-            .args([
-                "-f",
-                "rawvideo",
-                "-pix_fmt",
-                "rgba",
-                "-v",
-                "error",
-                "pipe:1",
-            ])
+    /// Frames of `size` (use `(info.width, info.height)` for full resolution).
+    pub fn open(info: &VideoInfo, start_sec: f64, size: (u32, u32)) -> Result<Self> {
+        let child = decoder_command(info, start_sec, size)
+            .args(["-f", "rawvideo", "-pix_fmt", "rgba", "-v", "error", "pipe:1"])
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
@@ -254,7 +288,7 @@ impl FrameStream {
 
         Ok(Self {
             child,
-            frame_bytes: (info.width * info.height * 4) as usize,
+            frame_bytes: (size.0 * size.1 * 4) as usize,
         })
     }
 
@@ -359,7 +393,51 @@ impl VideoEncoder {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_ffmpeg_info;
+    use super::*;
+
+    /// User rotation turns decoded frames, preview scaling and the exported file.
+    #[test]
+    fn rotation_applies_to_decode_and_export() {
+        let dir = std::env::temp_dir().join(format!("rs_rot_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("src.mp4");
+        let ok = ffmpeg_command()
+            .args(["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=64x32:rate=10:duration=1",
+                   "-pix_fmt", "yuv420p", "-c:v", "libx264"])
+            .arg(&src)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "ffmpeg should create the test clip");
+
+        let info = probe_video(&src).unwrap();
+        assert_eq!((info.width, info.height, info.rotation), (64, 32, 0));
+        let left = info.with_rotation(3);
+        assert_eq!((left.width, left.height), (32, 64));
+        assert_eq!(left.with_rotation(2).width, 64);
+        assert_eq!(left.with_rotation(0).width, 64);
+        assert_eq!(left.fit(32), (16, 32));
+
+        let frame = decode_frame_at(&left, 0.0, (32, 64)).unwrap();
+        assert_eq!(frame.len(), 32 * 64 * 4);
+        let small = decode_frame_at(&left, 0.0, left.fit(32)).unwrap();
+        assert_eq!(small.len(), 16 * 32 * 4);
+
+        let out = dir.join("out.mp4");
+        let mut stream = FrameStream::open(&left, 0.0, (left.width, left.height)).unwrap();
+        let mut enc = VideoEncoder::open(&left, &out).unwrap();
+        let mut buf = vec![0u8; (left.width * left.height * 4) as usize];
+        let mut n = 0;
+        while stream.next_frame(&mut buf).unwrap() {
+            enc.write_frame(&buf).unwrap();
+            n += 1;
+        }
+        enc.finish().unwrap();
+        assert!(n >= 9, "decoded {n} frames");
+        let exported = probe_video(&out).unwrap();
+        assert_eq!((exported.width, exported.height), (32, 64));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn parses_ffmpeg_stream_info() {

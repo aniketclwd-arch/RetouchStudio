@@ -91,6 +91,7 @@ pub struct DetectionResult {
 
 impl DetectionResult {
     /// Highest tracking confidence among the faces (0 when there are none).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn best_confidence(&self) -> f32 {
         self.faces.iter().map(|f| f.landmarks.confidence).fold(0.0, f32::max)
     }

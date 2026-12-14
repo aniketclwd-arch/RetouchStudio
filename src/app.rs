@@ -1,10 +1,11 @@
-use crate::face_detect::{DetectionResult, FaceDetectorOnnx};
+use crate::face_detect::FaceDetectorOnnx;
 use crate::models::{self, ModelId, SharedDownload, MODELS};
+use crate::preview::{Cmd, Event, FaceOverlay, PreviewWorker};
 use crate::restore::FaceRestorer;
 use crate::settings::{AiConfig, Device, Hardware, QualityTier, RestorePreview, Settings};
 use crate::gpu_retouch::RetouchGpu;
 use crate::retouch::{RetouchParams, RetouchTab};
-use crate::video::{decode_frame_at, probe_video, FrameStream, VideoEncoder, VideoInfo};
+use crate::video::{FrameStream, VideoEncoder, VideoInfo};
 use eframe::egui;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -41,18 +42,21 @@ impl Default for ExportStatus {
 }
 
 pub struct RetouchApp {
-    gpu: Option<RetouchGpu>,
+    /// Decoding, face tracking and retouching for the preview run here, off the UI thread.
+    preview: PreviewWorker,
     gpu_error: Option<String>,
 
     video: Option<VideoInfo>,
     current_time: f64,
     playing: bool,
-    last_tick: Instant,
+    /// A video is being opened (probe + first frame).
+    opening: bool,
+    /// AI models are (re)loading on the worker.
+    models_loading: bool,
+    detector_gpu: bool,
+    /// `Some(uses_gpu)` when AI face restore is available.
+    restorer: Option<bool>,
 
-    raw_frame: Option<Vec<u8>>,
-    processed_frame: Option<Vec<u8>>,
-    face_detector: Option<FaceDetectorOnnx>,
-    restorer: Option<FaceRestorer>,
     settings: Settings,
     settings_draft: Settings,
     show_settings: bool,
@@ -60,12 +64,10 @@ pub struct RetouchApp {
     ai_cfg: AiConfig,
     downloads: SharedDownload,
     seen_downloads: u32,
-    last_playing: bool,
-    current_det: DetectionResult,
+    faces: Vec<FaceOverlay>,
 
     preview_tex: Option<egui::TextureHandle>,
     before_tex: Option<egui::TextureHandle>,
-    needs_reprocess: bool,
 
     params: RetouchParams,
     active_tab: RetouchTab,
@@ -79,7 +81,6 @@ pub struct RetouchApp {
     /// Frames rendered so far (used to maximize the window once it exists).
     frame_count: u64,
 
-    playback_stream: Option<FrameStream>,
     export_status: Arc<Mutex<ExportStatus>>,
     export_cancel: Arc<AtomicBool>,
     status_msg: String,
@@ -96,16 +97,16 @@ impl RetouchApp {
         let hardware = Hardware::detect(gpu.as_ref().map(|g| &g.adapter_info));
         let settings = Settings::load();
         let ai_cfg = AiConfig::resolve(&settings, &hardware);
+        let preview = PreviewWorker::start(gpu, cc.egui_ctx.clone());
         let mut app = Self {
-            gpu,
+            preview,
             gpu_error,
             video: None,
             current_time: 0.0,
             playing: false,
-            last_tick: Instant::now(),
-            raw_frame: None,
-            processed_frame: None,
-            face_detector: None,
+            opening: false,
+            models_loading: false,
+            detector_gpu: false,
             restorer: None,
             settings_draft: settings.clone(),
             settings,
@@ -114,11 +115,9 @@ impl RetouchApp {
             ai_cfg,
             downloads: SharedDownload::default(),
             seen_downloads: 0,
-            last_playing: false,
-            current_det: DetectionResult::default(),
+            faces: Vec::new(),
             preview_tex: None,
             before_tex: None,
-            needs_reprocess: false,
             params: RetouchParams::preset_natural(),
             active_tab: RetouchTab::Face,
             split_compare: false,
@@ -129,11 +128,11 @@ impl RetouchApp {
             fullscreen: false,
             last_pointer_move: Instant::now(),
             frame_count: 0,
-            playback_stream: None,
             export_status: Arc::new(Mutex::new(ExportStatus::default())),
             export_cancel: Arc::new(AtomicBool::new(false)),
             status_msg: "Ready — open or drop a video to begin".to_string(),
         };
+        app.send_params();
         app.load_ai_models();
         if let Some(e) = crate::bundle::error() {
             app.status_msg = format!("Could not unpack the bundled tools and models: {e}");
@@ -144,38 +143,82 @@ impl RetouchApp {
         app
     }
 
-    /// (Re)create the AI models for the current settings. Falls back to Lite if anything fails.
+    /// (Re)create the AI models for the current settings, on the preview worker.
+    /// The worker falls back to Lite if anything fails and reports what it loaded.
     fn load_ai_models(&mut self) {
         self.ai_cfg = AiConfig::resolve(&self.settings, &self.hardware);
-        self.face_detector = match FaceDetectorOnnx::new(&self.ai_cfg) {
-            Ok(d) => Some(d),
-            Err(e) => {
-                self.status_msg = format!("AI models failed to load ({e}); using Lite mode");
-                self.ai_cfg = AiConfig::lite();
-                FaceDetectorOnnx::new(&self.ai_cfg).ok()
-            }
-        };
-        self.restorer = if self.ai_cfg.restore {
-            FaceRestorer::new(self.ai_cfg.use_gpu, self.ai_cfg.threads).ok()
-        } else {
-            None
-        };
-        if self.video.is_some() {
-            let t = self.current_time;
-            self.seek_to(t);
-        }
+        self.models_loading = true;
+        self.preview.send(Cmd::LoadModels(self.ai_cfg.clone()));
+    }
+
+    fn send_params(&self) {
+        self.preview.send(Cmd::Params(self.params.clone(), self.settings.restore_preview));
     }
 
     fn ai_status_text(&self) -> String {
-        let dev = match &self.face_detector {
-            Some(d) if d.gpu_active => "GPU",
-            _ => "CPU",
-        };
-        let restore = match &self.restorer {
-            Some(r) => format!(" · Restore {}", if r.gpu { "GPU" } else { "CPU" }),
+        if self.models_loading {
+            return format!("AI: {} · loading…", self.ai_cfg.tier.label());
+        }
+        let dev = if self.detector_gpu { "GPU" } else { "CPU" };
+        let restore = match self.restorer {
+            Some(gpu) => format!(" · Restore {}", if gpu { "GPU" } else { "CPU" }),
             None => String::new(),
         };
         format!("AI: {} · {}{}", self.ai_cfg.tier.label(), dev, restore)
+    }
+
+    /// Apply everything the preview worker has sent since the last frame.
+    fn poll_preview(&mut self, ctx: &egui::Context) {
+        let mut latest_frame = None;
+        while let Some(ev) = self.preview.try_recv() {
+            match ev {
+                Event::Opened(Ok(info)) => {
+                    self.opening = false;
+                    self.status_msg = video_summary(&info);
+                    self.current_time = 0.0;
+                    self.video = Some(info);
+                }
+                Event::Opened(Err(e)) => {
+                    self.opening = false;
+                    self.status_msg = format!("Failed to open video: {e}");
+                }
+                Event::Rotated(info) => {
+                    self.status_msg = video_summary(&info);
+                    self.video = Some(info);
+                }
+                Event::Frame(f) => latest_frame = Some(f),
+                Event::Ended => self.playing = false,
+                Event::Models(m) => {
+                    self.models_loading = false;
+                    self.ai_cfg = m.cfg;
+                    self.detector_gpu = m.detector_gpu;
+                    self.restorer = m.restorer;
+                    if let Some(e) = m.error {
+                        self.status_msg = format!("AI models failed to load ({e}); using Lite mode");
+                    }
+                }
+                Event::Error(e) => self.status_msg = e,
+            }
+        }
+        // Only the newest frame is worth uploading.
+        if let Some(f) = latest_frame {
+            if self.playing {
+                self.current_time = f.time;
+            }
+            let before = egui::ColorImage::from_rgba_unmultiplied(f.size, &f.before);
+            let after = egui::ColorImage::from_rgba_unmultiplied(f.size, &f.after);
+            match (&mut self.before_tex, &mut self.preview_tex) {
+                (Some(b), Some(a)) if b.size() == f.size => {
+                    b.set(before, Default::default());
+                    a.set(after, Default::default());
+                }
+                _ => {
+                    self.before_tex = Some(ctx.load_texture("before_frame", before, Default::default()));
+                    self.preview_tex = Some(ctx.load_texture("after_frame", after, Default::default()));
+                }
+            }
+            self.faces = f.faces;
+        }
     }
 
     fn poll_downloads(&mut self, ctx: &egui::Context) {
@@ -401,8 +444,8 @@ impl RetouchApp {
         if apply {
             self.settings = self.settings_draft.clone();
             let saved = self.settings.save();
+            self.send_params();
             self.load_ai_models();
-            self.needs_reprocess = true;
             self.status_msg = match saved {
                 Ok(()) => format!("Settings saved. {}", self.ai_status_text()),
                 Err(e) => format!("Settings applied but could not be saved: {e}"),
@@ -413,169 +456,50 @@ impl RetouchApp {
         }
     }
 
-    fn reset_trackers(&mut self) {
-        if let Some(d) = self.face_detector.as_mut() {
-            d.reset();
-        }
-        if let Some(g) = self.gpu.as_mut() {
-            g.reset_auto();
-        }
-    }
-
     fn open_video(&mut self, path: PathBuf) {
         self.playing = false;
-        self.playback_stream = None;
-        self.reset_trackers();
-
-        match probe_video(&path) {
-            Ok(info) => {
-                self.status_msg = format!(
-                    "{}  •  {}×{}  •  {:.1} fps  •  {:.1}s",
-                    path.file_name().unwrap_or_default().to_string_lossy(),
-                    info.width,
-                    info.height,
-                    info.fps,
-                    info.duration
-                );
-                self.current_time = 0.0;
-                if let Ok(frame) = decode_frame_at(&info, 0.0) {
-                    if let Some(d) = self.face_detector.as_mut() {
-                        self.current_det = d.detect(&frame, info.width, info.height);
-                    }
-                    self.raw_frame = Some(frame);
-                    self.needs_reprocess = true;
-                }
-                self.video = Some(info);
-            }
-            Err(e) => {
-                self.status_msg = format!("Failed to open video: {e}");
-            }
-        }
+        self.opening = true;
+        self.status_msg = format!(
+            "Opening {}…",
+            path.file_name().unwrap_or_default().to_string_lossy()
+        );
+        self.preview.send(Cmd::Open(path));
     }
 
     fn seek_to(&mut self, t: f64) {
-        let Some(info) = self.video.clone() else {
+        let Some(info) = &self.video else {
             return;
         };
-        let clamped = t.clamp(0.0, info.duration.max(0.0));
-        self.current_time = clamped;
-        self.playback_stream = None;
-        self.reset_trackers();
-        if let Ok(frame) = decode_frame_at(&info, clamped) {
-            if let Some(d) = self.face_detector.as_mut() {
-                self.current_det = d.detect(&frame, info.width, info.height);
-            }
-            self.raw_frame = Some(frame);
-            self.needs_reprocess = true;
-        }
+        self.playing = false;
+        self.current_time = t.clamp(0.0, info.duration.max(0.0));
+        self.preview.send(Cmd::Seek(self.current_time));
     }
 
-    fn step_playback(&mut self) {
-        if !self.playing {
+    fn toggle_play(&mut self) {
+        let Some(info) = &self.video else {
             return;
-        }
-        let Some(info) = self.video.clone() else {
+        };
+        if self.playing {
             self.playing = false;
-            return;
-        };
-
-        let frame_dur = 1.0 / info.fps.max(1.0);
-        if self.last_tick.elapsed() < Duration::from_secs_f64(frame_dur * 0.9) {
-            return;
-        }
-        self.last_tick = Instant::now();
-
-        if self.playback_stream.is_none() {
-            match FrameStream::open(&info, self.current_time) {
-                Ok(stream) => self.playback_stream = Some(stream),
-                Err(e) => {
-                    self.status_msg = format!("Playback error: {e}");
-                    self.playing = false;
-                    return;
-                }
-            }
-        }
-
-        let frame_bytes = (info.width * info.height * 4) as usize;
-        let mut buf = vec![0u8; frame_bytes];
-        if let Some(stream) = self.playback_stream.as_mut() {
-            match stream.next_frame(&mut buf) {
-                Ok(true) => {
-                    self.current_time = (self.current_time + frame_dur).min(info.duration);
-                    if let Some(d) = self.face_detector.as_mut() {
-                        self.current_det = d.detect(&buf, info.width, info.height);
-                    }
-                    self.raw_frame = Some(buf);
-                    self.needs_reprocess = true;
-                }
-                Ok(false) => {
-                    self.playing = false;
-                    self.playback_stream = None;
-                }
-                Err(e) => {
-                    self.status_msg = format!("Decode error: {e}");
-                    self.playing = false;
-                    self.playback_stream = None;
-                }
-            }
-        }
-    }
-
-    fn reprocess_if_needed(&mut self, ctx: &egui::Context) {
-        if !self.needs_reprocess {
-            return;
-        }
-        self.needs_reprocess = false;
-
-        let (Some(info), Some(raw)) = (&self.video, &self.raw_frame) else {
-            return;
-        };
-
-        let size = [info.width as usize, info.height as usize];
-        let before_img = egui::ColorImage::from_rgba_unmultiplied(size, raw);
-        self.before_tex = Some(ctx.load_texture("before_frame", before_img, Default::default()));
-
-        // AI face restore on a copy of the frame (expensive: honour the preview setting).
-        let restore_now = self.params.face_restore > 0.5
-            && match self.settings.restore_preview {
-                RestorePreview::Always => true,
-                RestorePreview::WhenPaused => !self.playing,
-                RestorePreview::Off => false,
-            };
-        let restored;
-        let raw: &Vec<u8> = match (&mut self.restorer, restore_now) {
-            (Some(r), true) => {
-                let mut copy = raw.clone();
-                let _ = r.apply(&mut copy, info.width, info.height, &self.current_det.faces, self.params.face_restore / 100.0);
-                restored = copy;
-                &restored
-            }
-            _ => raw,
-        };
-
-        let processed = if let Some(gpu) = self.gpu.as_mut() {
-            match gpu.process_frame(
-                raw,
-                info.width,
-                info.height,
-                &self.params,
-                &self.current_det.faces,
-            ) {
-                Ok(out) => out,
-                Err(e) => {
-                    self.status_msg = format!("GPU process error: {e}");
-                    raw.clone()
-                }
-            }
+            self.preview.send(Cmd::Pause);
         } else {
-            raw.clone()
-        };
-
-        let after_img = egui::ColorImage::from_rgba_unmultiplied(size, &processed);
-        self.preview_tex = Some(ctx.load_texture("after_frame", after_img, Default::default()));
-        self.processed_frame = Some(processed);
+            // At the end: start over.
+            if self.current_time >= info.duration - 1.0 / info.fps.max(1.0) {
+                self.current_time = 0.0;
+                self.preview.send(Cmd::Seek(0.0));
+            }
+            self.playing = true;
+            self.preview.send(Cmd::Play);
+        }
     }
 
+    /// Turn the video by quarter clockwise quarter turns (3 = 90° counter-clockwise).
+    fn rotate_by(&mut self, quarter: u8) {
+        if let Some(info) = &self.video {
+            let q = (info.rotation + quarter) % 4;
+            self.preview.send(Cmd::Rotate(q));
+        }
+    }
     fn start_export(&mut self, output_path: PathBuf) {
         let Some(info) = self.video.clone() else {
             return;
@@ -604,7 +528,7 @@ impl RetouchApp {
                 } else {
                     None
                 };
-                let mut stream = FrameStream::open(&info, 0.0)?;
+                let mut stream = FrameStream::open(&info, 0.0, (info.width, info.height))?;
                 let mut encoder = VideoEncoder::open(&info, &output_path)?;
 
                 let frame_bytes = (info.width * info.height * 4) as usize;
@@ -701,13 +625,20 @@ impl RetouchApp {
                 i.key_pressed(egui::Key::Home),
             )
         });
+        if let Some(shift) = ctx.input(|i| {
+            i.events.iter().find_map(|e| match e {
+                egui::Event::Key { key: egui::Key::R, pressed: true, repeat: false, modifiers, .. } => Some(modifiers.shift),
+                _ => None,
+            })
+        }) {
+            self.rotate_by(if shift { 3 } else { 1 });
+        }
         self.hold_original_key = hold_b;
         if self.video.is_none() {
             return;
         }
         if space {
-            self.playing = !self.playing;
-            self.last_tick = Instant::now();
+            self.toggle_play();
         }
         if toggle_c {
             self.split_compare = !self.split_compare;
@@ -740,14 +671,9 @@ impl eframe::App for RetouchApp {
         self.frame_count += 1;
 
         self.handle_input(ctx);
-        if self.last_playing && !self.playing && self.params.face_restore > 0.5 {
-            self.needs_reprocess = true; // show the restored frame once paused
-        }
-        self.last_playing = self.playing;
         self.poll_downloads(ctx);
         self.settings_window(ctx);
-        self.step_playback();
-        self.reprocess_if_needed(ctx);
+        self.poll_preview(ctx);
 
         if self.playing {
             ctx.request_repaint();
@@ -839,6 +765,32 @@ impl eframe::App for RetouchApp {
                         if ui.add(fs_btn).on_hover_text("Full-screen preview (F)").clicked() {
                             self.set_fullscreen(ctx, true);
                         }
+                        let rotation = self.video.as_ref().map(|v| v.rotation).unwrap_or(0);
+                        for (label, quarter, hint) in [
+                            ("Rotate Left", 3u8, "Rotate 90° counter-clockwise (Shift+R)"),
+                            ("Rotate Right", 1u8, "Rotate 90° clockwise (R)"),
+                        ] {
+                            let b = egui::Button::new(
+                                egui::RichText::new(label).size(12.5).color(TEXT_PRIMARY),
+                            )
+                            .fill(BG_CARD)
+                            .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
+                            .corner_radius(6.0);
+                            if ui
+                                .add(b)
+                                .on_hover_text(format!("{hint}. Applies to the preview and the export."))
+                                .clicked()
+                            {
+                                self.rotate_by(quarter);
+                            }
+                        }
+                        if rotation != 0 {
+                            ui.label(
+                                egui::RichText::new(match rotation { 1 => "90° right", 2 => "180°", _ => "90° left" })
+                                    .size(12.0)
+                                    .color(ACCENT),
+                            );
+                        }
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -916,7 +868,7 @@ impl eframe::App for RetouchApp {
                         .corner_radius(5.0);
                         if ui.add(reset_btn).clicked() {
                             self.params = RetouchParams::default();
-                            self.needs_reprocess = true;
+                            self.send_params();
                         }
                     });
                 });
@@ -1249,8 +1201,8 @@ impl eframe::App for RetouchApp {
                             .inner_margin(egui::Margin::symmetric(10, 8))
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
-                                    let conf = self.current_det.best_confidence();
-                                    let n_faces = self.current_det.faces.iter().filter(|f| f.landmarks.confidence > 0.15).count();
+                                    let conf = self.faces.iter().map(|f| f.confidence).fold(0.0, f32::max);
+                                    let n_faces = self.faces.iter().filter(|f| f.confidence > 0.15).count();
                                     let dot_color = if conf > 0.55 {
                                         ACCENT
                                     } else {
@@ -1279,7 +1231,7 @@ impl eframe::App for RetouchApp {
                     });
 
                 if changed {
-                    self.needs_reprocess = true;
+                    self.send_params();
                 }
             });
 
@@ -1306,8 +1258,7 @@ impl eframe::App for RetouchApp {
                         .corner_radius(6.0)
                         .min_size(egui::vec2(64.0, 26.0));
                         if ui.add(play_btn).clicked() {
-                            self.playing = !self.playing;
-                            self.last_tick = Instant::now();
+                            self.toggle_play();
                         }
 
                         let fps = info.fps.max(1.0);
@@ -1357,7 +1308,7 @@ impl eframe::App for RetouchApp {
                     ui.label(egui::RichText::new(msg).size(11.5).color(TEXT_MUTED));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
-                            egui::RichText::new("Space play  ·  Left/Right frame  ·  hold B original  ·  C compare  ·  M mesh  ·  F full screen")
+                            egui::RichText::new("Space play  ·  Left/Right frame  ·  hold B original  ·  C compare  ·  M mesh  ·  R / Shift+R rotate  ·  F full screen")
                                 .size(11.0)
                                 .color(egui::Color32::from_rgb(98, 104, 120)),
                         );
@@ -1384,6 +1335,16 @@ impl eframe::App for RetouchApp {
                             .inner_margin(egui::Margin::symmetric(32, 24))
                             .show(ui, |ui| {
                                 ui.vertical_centered(|ui| {
+                                    if self.opening || self.video.is_some() {
+                                        ui.spinner();
+                                        ui.add_space(6.0);
+                                        ui.label(
+                                            egui::RichText::new("Opening video…")
+                                                .size(14.0)
+                                                .color(TEXT_PRIMARY),
+                                        );
+                                        return;
+                                    }
                                     ui.label(
                                         egui::RichText::new("Retouch Studio")
                                             .strong()
@@ -1496,6 +1457,30 @@ impl eframe::App for RetouchApp {
                     );
                 }
 
+                // The worker is preparing a new still frame (open / seek / slider change).
+                if (self.opening || self.preview.busy()) && !self.playing {
+                    let badge = egui::Rect::from_min_size(
+                        egui::pos2(img_rect.max.x - 128.0, img_rect.min.y + 10.0),
+                        egui::vec2(118.0, 26.0),
+                    );
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(badge), |ui| {
+                        egui::Frame::new()
+                            .fill(egui::Color32::from_rgba_unmultiplied(12, 13, 16, 200))
+                            .corner_radius(6.0)
+                            .inner_margin(egui::Margin::symmetric(8, 4))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.add(egui::Spinner::new().size(12.0).color(ACCENT));
+                                    ui.label(
+                                        egui::RichText::new(if self.opening { "Opening…" } else { "Processing…" })
+                                            .size(11.5)
+                                            .color(TEXT_PRIMARY),
+                                    );
+                                });
+                            });
+                    });
+                }
+
                 // Export progress / result card over the preview.
                 if export_snapshot.0 || export_snapshot.3.is_some() || export_snapshot.4.is_some() {
                     let card = egui::Rect::from_center_size(
@@ -1558,7 +1543,7 @@ impl eframe::App for RetouchApp {
                             img_rect.min.y + pt[1] * img_rect.height(),
                         )
                     };
-                    for face in self.current_det.faces.iter().filter(|f| f.landmarks.confidence > 0.15) {
+                    for face in self.faces.iter().filter(|f| f.confidence > 0.15) {
                         for &pt in &face.points_106 {
                             painter.circle_filled(to_screen(pt), 2.0, ACCENT);
                         }
@@ -1606,8 +1591,7 @@ impl eframe::App for RetouchApp {
                                         .corner_radius(6.0)
                                         .min_size(egui::vec2(64.0, 26.0));
                                         if ui.add(play_btn).clicked() {
-                                            self.playing = !self.playing;
-                                            self.last_tick = Instant::now();
+                                            self.toggle_play();
                                         }
                                         ui.add_space(8.0);
                                         let w = (ui.available_width() - 330.0).max(120.0);
@@ -1648,6 +1632,17 @@ impl eframe::App for RetouchApp {
                 }
             });
     }
+}
+
+fn video_summary(info: &VideoInfo) -> String {
+    format!(
+        "{}  •  {}×{}  •  {:.1} fps  •  {:.1}s",
+        info.path.file_name().unwrap_or_default().to_string_lossy(),
+        info.width,
+        info.height,
+        info.fps,
+        info.duration
+    )
 }
 
 fn draw_badge(painter: &egui::Painter, pos: egui::Pos2, text: &str) {
